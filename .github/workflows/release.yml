@@ -1,0 +1,62 @@
+name: release
+
+# A pushed tag vX.Y.Z, pushed by colinrozzi: test and build with a read-only token, then
+# publish release vX.Y.Z with root.wasm, root.wasm.sha256 and manifest.toml, built by nix
+# from the tagged commit (anyone can rebuild the same bytes: nix build
+# github:colinrozzi/root/vX.Y.Z#root). As sup's templates/actor and docs/repo-rules.md: the
+# write token never runs the build, and a release is never replaced (immutable releases on).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Test, then build
+        run: |
+          nix build .#checks.x86_64-linux.default -L
+          nix build .#root
+          mkdir dist && cp result/root.wasm result/root.wasm.sha256 result/manifest.toml dist/
+          cat dist/root.wasm.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  # Its own job, so the write token never runs the build. Only a tag colinrozzi pushed.
+  release:
+    needs: build
+    if: github.ref_type == 'tag' && github.actor == 'colinrozzi'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $tag exists; make a new version"
+            exit 1
+          fi
+          sha=$(cut -d' ' -f1 dist/root.wasm.sha256)
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --title "root $tag" \
+            --notes "root.wasm sha256: $sha. Rebuild: nix build github:$GITHUB_REPOSITORY/$tag#root" \
+            dist/root.wasm dist/root.wasm.sha256 dist/manifest.toml
+          printf '### root %s\n\nroot.wasm sha256 `%s`\n' "$tag" "$sha" >> "$GITHUB_STEP_SUMMARY"

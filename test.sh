@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# root/test.sh THEATER ROOT_WASM CHILD_WASM [PORT] — run the root actor under
+# test.sh THEATER ROOT_WASM CHILD_WASM [PORT [MANIFEST]] — run the root actor under
 # plain `theater spawn` and drive its control port: status answers; a child
 # (test-child) starts, lists as running and stops; a child that ends by itself
 # lists as died; a bad name or a missing manifest is refused; starts and stops
 # are logged with their connection. Exits non-zero on the first thing wrong.
 set -euo pipefail
 theater=$1 root_wasm=$2 child_wasm=$3 port=${4:-7900}
-here=$(cd "$(dirname "$0")" && pwd)
+manifest=${5:-$(cd "$(dirname "$0")" && pwd)/manifest.toml}
 dir=$(mktemp -d)
 pid=
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$dir"' EXIT
@@ -15,7 +15,7 @@ fail() { echo "FAIL: $*"; echo "--- theater log:"; cat "$dir/log"; exit 1; }
 # The committed manifest, with the wasm, a scratch manifest dir and the port filled in.
 mkdir "$dir/manifests"
 sed -e "s|@ROOT_WASM@|$root_wasm|" -e "s|/etc/host/manifests|$dir/manifests|" \
-  -e "s|127.0.0.1:7900|127.0.0.1:$port|g" "$here/manifest.toml" > "$dir/root.toml"
+  -e "s|127.0.0.1:7900|127.0.0.1:$port|g" "$manifest" > "$dir/root.toml"
 # Each child says every grant it gets, as the README asks (a block left out keeps root's).
 child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runtime block
   {
