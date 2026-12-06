@@ -411,10 +411,16 @@ fn status() -> String {
     out
 }
 
-/// A file under /proc, read through the filesystem handler, whose sandbox root
-/// the manifest sets to /proc (so the path is relative to it).
+/// A file under /proc.
 fn read_proc(name: &str) -> Result<String, String> {
-    let v = res(fs_read_file(String::from(name)))?;
+    read_file(&format!("/proc/{}", name))
+}
+
+/// An absolute path, read through the filesystem handler. Its sandbox root is
+/// / (read-only, and only the paths the manifest allows), and it takes paths
+/// relative to that root.
+fn read_file(path: &str) -> Result<String, String> {
+    let v = res(fs_read_file(String::from(path.trim_start_matches('/'))))?;
     Ok(String::from_utf8_lossy(&bytes(&v)).into_owned())
 }
 
@@ -481,7 +487,19 @@ fn start(name: &str, conn: &str, peer: &str) -> String {
     }
     let manifest = format!("{}/{}.toml", r.manifests, name);
     log(format!("root: start {} ({}) asked by {} on connection {}", name, manifest, peer, conn));
-    let id = match res(runtime_spawn(manifest.clone(), None, None)) {
+    let text = match read_file(&manifest) {
+        Ok(t) => t,
+        Err(e) => {
+            log(format!("root: start {} refused: {}", name, e));
+            return format!("err no manifest for {}: {}", name, one_line(&e));
+        }
+    };
+    if let Err(e) = explicit(&text) {
+        log(format!("root: start {} refused: {}", name, e));
+        return format!("err {}", e);
+    }
+    // The text it checked is the text that runs: spawned inline, not reread.
+    let id = match res(runtime_spawn(format!("inline:{}", text), None, None)) {
         Ok(Value::String(id)) => id,
         Ok(_) => return String::from("err spawn answered without an id"),
         Err(e) => {
@@ -503,6 +521,65 @@ fn start(name: &str, conn: &str, peer: &str) -> String {
     r.children.push(Child { name: name.to_string(), id: id.clone(), manifest, state });
     prune();
     format!("ok {}", id)
+}
+
+/// A child keeps every grant of root's that its manifest leaves out (theater
+/// narrows on spawn from the spawner's set), so a manifest must say what it
+/// gets of the two that matter most: a tcp handler with its own
+/// `allowed_listen` (else it may listen on the control port), and a runtime
+/// policy (lux, da6c7207). A line scan, not a TOML parser: the manifests are
+/// root's and reviewed, and this only catches an omission.
+fn explicit(text: &str) -> Result<(), String> {
+    let mut table = String::new();
+    let mut in_string = false;
+    let (mut runtime, mut tcp_listen) = (false, false);
+    let (mut htype, mut hlisten) = (String::new(), false);
+    let mut end_handler = |htype: &mut String, hlisten: &mut bool| {
+        if htype == "tcp" && *hlisten {
+            tcp_listen = true;
+        }
+        htype.clear();
+        *hlisten = false;
+    };
+    for raw in text.lines() {
+        let quotes = raw.matches("\"\"\"").count();
+        if in_string {
+            in_string = quotes % 2 == 0;
+            continue;
+        }
+        let line = raw.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if table == "handler" {
+                end_handler(&mut htype, &mut hlisten);
+            }
+            table = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+            if table == "permission_policy.runtime" {
+                runtime = true;
+            }
+        } else if let Some((key, value)) = line.split_once('=') {
+            let (key, value) = (key.trim(), value.trim());
+            match table.as_str() {
+                "handler" if key == "type" => htype = value.trim_matches('"').to_string(),
+                "handler" if key == "allowed_listen" => hlisten = true,
+                "permission_policy" if key == "runtime" => runtime = true,
+                _ => {}
+            }
+        }
+        if quotes % 2 == 1 {
+            in_string = true;
+        }
+    }
+    if table == "handler" {
+        end_handler(&mut htype, &mut hlisten);
+    }
+    match (runtime, tcp_listen) {
+        (true, true) => Ok(()),
+        (false, _) => Err(String::from("the manifest must say its runtime grant ([permission_policy.runtime])")),
+        (_, false) => Err(String::from("the manifest must say where it may listen (a tcp [[handler]] with allowed_listen)")),
+    }
 }
 
 fn stop(name: &str, conn: &str, peer: &str) -> String {

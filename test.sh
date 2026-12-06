@@ -16,17 +16,22 @@ fail() { echo "FAIL: $*"; echo "--- theater log:"; cat "$dir/log"; exit 1; }
 mkdir "$dir/manifests"
 sed -e "s|@ROOT_WASM@|$root_wasm|" -e "s|/etc/host/manifests|$dir/manifests|" \
   -e "s|127.0.0.1:7900|127.0.0.1:$port|g" "$here/manifest.toml" > "$dir/root.toml"
-for c in hello:stay early:exit late:later; do
-  cat > "$dir/manifests/${c%%:*}.toml" <<EOF
-name = "${c%%:*}"
-version = "0.1.0"
-package = "$child_wasm"
-initial_state = "${c#*:}"
-
-[[handler]]
-type = "self"
-EOF
-done
+# Each child says every grant it gets, as the README asks (a block left out keeps root's).
+child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runtime block
+  {
+    printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n\n' "$1" "$child_wasm" "$2"
+    printf '[[handler]]\ntype = "self"\n\n[[handler]]\ntype = "timer"\n\n'
+    [ "${3:-}" = tcp ] || printf '[[handler]]\ntype = "tcp"\nallowed_listen = []\nallowed_connect = []\n\n'
+    printf '[[handler]]\ntype = "process"\nallowed_programs = []\n\n'
+    printf '[permission_policy.file_system]\ntype = "disallow"\n\n'
+    [ "${3:-}" = runtime ] || printf '[permission_policy.runtime]\ntype = "disallow"\n'
+  } > "$dir/manifests/$1.toml"
+}
+child hello stay
+child early exit
+child late later
+child notcp stay tcp
+child noruntime stay runtime
 
 "$theater" spawn "$dir/root.toml" > "$dir/log" 2>&1 &
 pid=$!
@@ -77,7 +82,10 @@ expect list $'^ok 3\n.*\n.*\n[0-9a-f-]+ late [^ ]+ died$'
 grep -q "root: child late (.*) died$" "$dir/log" || fail "a monitored death isn't logged"
 expect 'start ../etc' '^err a name is'
 expect 'start Hello' '^err a name is'
-expect 'start nothere' '^err '
+expect 'start nothere' '^err no manifest for nothere'
+expect 'start notcp' '^err the manifest must say where it may listen'
+expect 'start noruntime' '^err the manifest must say its runtime grant'
+expect list $'^ok 3\n'   # the refused ones never started
 expect 'restart' '^err unknown command'
 grep -q "root: start hello .* asked by 127.0.0.1:" "$dir/log" || fail "a start isn't logged with its connection"
 grep -q "root: stop hello .* asked by 127.0.0.1:" "$dir/log" || fail "a stop isn't logged with its connection"

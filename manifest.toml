@@ -18,10 +18,13 @@ type = "self"
 type = "tcp"
 allowed_listen = ["127.0.0.1:7900"]
 
-# Reads /proc (uptime, loadavg, meminfo); paths are relative to this root.
+# Read-only, and only /proc (uptime, loadavg, meminfo) and the children's
+# manifests, which it checks before it starts one. On NixOS a file in /etc is a
+# symlink into the store, so the store is readable too (it is world-readable
+# and immutable anyway).
 [[handler]]
 type = "filesystem"
-path = "/proc"
+path = "/"
 
 [permission_policy.file_system]
 type = "restrict"
@@ -29,6 +32,8 @@ type = "restrict"
 read = true
 write = false
 execute = false
+allowed_paths = ["/proc", "/etc/host/manifests", "/nix/store"]
+write_paths = []
 
 # Disk usage: /proc has no statvfs, so `df` is its one program.
 [[handler]]
