@@ -2,7 +2,7 @@
 # package path and its own name filled in (@ROOT_WASM@, @HOST_NAME@) and runs
 # `theater spawn` on it.
 name = "root"
-version = "0.2.0"
+version = "0.2.1"
 package = "@ROOT_WASM@"
 # One key=value per line. listen: its one listener (TLS); host: its name, as
 # clients sign it; manifests: where `start NAME` finds <NAME>.toml; allowlist:
