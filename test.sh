@@ -1,21 +1,46 @@
 #!/usr/bin/env bash
-# test.sh THEATER ROOT_WASM CHILD_WASM [PORT [MANIFEST]] — run the root actor under
-# plain `theater spawn` and drive its control port: status answers; a child
-# (test-child) starts, lists as running and stops; a child that ends by itself
-# lists as died; a bad name or a missing manifest is refused; starts and stops
-# are logged with their connection. Exits non-zero on the first thing wrong.
+# test.sh THEATER ROOT_WASM CHILD_WASM CLIENT [PORT [MANIFEST]] — run the root actor
+# under plain `theater spawn` with a throwaway certificate and allowlist, and
+# drive it with the root client (and openssl s_client for what the client won't
+# do):
+# - the way in: a good key gets in with its rights; an unknown key, a wrong
+#   signature, a wrong pin, plain TCP, a line before auth, and a silent client
+#   are all refused or closed; failed auths from one address get limited;
+# - rights: read can status, list and logs but not start; start:hello and
+#   stop:hello can do just that; admin can do everything;
+# - the children (as v0): start, list, stop, deaths, refusals of bad names,
+#   missing manifests, and manifests without a tcp or runtime block;
+# - the log names each connection's key and each command's outcome.
+# Exits non-zero on the first thing wrong. Needs openssl on PATH.
 set -euo pipefail
-theater=$1 root_wasm=$2 child_wasm=$3 port=${4:-7900}
-manifest=${5:-$(cd "$(dirname "$0")" && pwd)/manifest.toml}
+theater=$1 root_wasm=$2 child_wasm=$3 client=$4 port=${5:-7900}
+manifest=${6:-$(cd "$(dirname "$0")" && pwd)/manifest.toml}
 dir=$(mktemp -d)
 pid=
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$dir"' EXIT
 fail() { echo "FAIL: $*"; echo "--- theater log:"; cat "$dir/log"; exit 1; }
 
-# The committed manifest, with the wasm, a scratch manifest dir and the port filled in.
-mkdir "$dir/manifests"
-sed -e "s|@ROOT_WASM@|$root_wasm|" -e "s|/etc/host/manifests|$dir/manifests|" \
-  -e "s|127.0.0.1:7900|127.0.0.1:$port|g" "$manifest" > "$dir/root.toml"
+# A certificate (the host makes its own on first boot), and keys.
+mkdir "$dir/manifests" "$dir/tls"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=testhost \
+  -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.pem" 2>/dev/null
+pin=$("$client" fingerprint "$dir/tls/cert.pem")
+[ "$pin" = "$(openssl x509 -in "$dir/tls/cert.pem" -outform DER | sha256sum | cut -d' ' -f1)" ] \
+  || { echo "FAIL: root fingerprint disagrees with openssl"; exit 1; }
+for k in admin reader operator stranger; do "$client" keygen "$dir/$k.key" > "$dir/$k.pub"; done
+cat > "$dir/allowlist" <<EOF
+# name public-key rights...
+admin $(cat "$dir/admin.pub") admin
+reader $(cat "$dir/reader.pub") read
+operator $(cat "$dir/operator.pub") start:hello stop:hello
+EOF
+
+# The committed manifest, with the paths, the name and the port filled in, and
+# a short auth deadline so the timeout check is quick.
+sed -e "s|@ROOT_WASM@|$root_wasm|" -e "s|@HOST_NAME@|testhost|" \
+  -e "s|/etc/host/manifests|$dir/manifests|" -e "s|/etc/host/root/allowlist|$dir/allowlist|" \
+  -e "s|/var/lib/host/tls|$dir/tls|g" -e "s|0.0.0.0:7900|127.0.0.1:$port|g" \
+  -e "/^manifests=/a auth_timeout_ms=2000" "$manifest" > "$dir/root.toml"
 # Each child says every grant it gets, as the README asks (a block left out keeps root's).
 child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runtime block
   {
@@ -40,35 +65,42 @@ for _ in $(seq 1 60); do
   kill -0 "$pid" 2>/dev/null || fail "theater exited before the root listened"
   sleep 0.5
 done
-grep -q "root: listening" "$dir/log" || fail "the root never listened"
+grep -q "root: listening on 127.0.0.1:$port (TLS) as host testhost, cert sha256 $pin, keys: admin reader operator" "$dir/log" \
+  || fail "the root never listened, or doesn't say its pin and keys"
 
-# ask CMD: send one line, print the answer (an "ok N" from list is followed by N lines).
-ask() {
-  exec 3<>"/dev/tcp/127.0.0.1/$port"
-  printf '%s\n' "$1" >&3
-  local first line n
-  IFS= read -r -t 15 first <&3 || fail "no answer to '$1'"
-  echo "$first"
-  if [ "$1" = list ] && [[ $first =~ ^ok\ ([0-9]+)$ ]]; then
-    n=${BASH_REMATCH[1]}
-    for _ in $(seq 1 "$n"); do IFS= read -r -t 15 line <&3 || fail "short list"; echo "$line"; done
-  fi
-  exec 3>&-
+# askas KEY [CLIENT-FLAGS...] -- CMD...: one command as KEY; prints the answer, never fails
+askas() {
+  local key=$1; shift
+  local flags=()
+  while [ "$1" != -- ]; do flags+=("$1"); shift; done; shift
+  "$client" --host testhost --connect "127.0.0.1:$port" --pin "$pin" --key "$dir/$key.key" --as "$key" "${flags[@]}" "$@" 2>&1 || true
 }
-expect() { # expect CMD REGEX
+ask() { askas admin -- "$@"; }
+expect_as() { # expect_as KEY CMD REGEX
   local got
-  got=$(ask "$1")
-  [[ $got =~ $2 ]] || fail "'$1' answered '$got', wanted /$2/"
-  echo "ok: $1 -> $(head -1 <<<"$got")"
+  got=$(askas "$1" -- $2)
+  [[ $got =~ $3 ]] || fail "'$2' as $1 answered '$got', wanted /$3/"
+  echo "ok: $2 as $1 -> $(head -1 <<<"$got")"
 }
+expect() { expect_as admin "$1" "$2"; }
 
+# --- rights
 expect status '^ok uptime_s=[0-9.]+ load=[0-9.]+,[0-9.]+,[0-9.]+ mem_total_kb=[0-9]+ mem_available_kb=[0-9]+ disk_total_kb=[0-9]+ disk_used_kb=[0-9]+ disk_avail_kb=[0-9]+$'
-expect list '^ok 0$'
+expect_as reader status '^ok uptime_s='
+expect_as reader list '^ok 0$'
+expect_as reader logs $'^ok [0-9]+\n.*root: listening'
+expect_as reader 'start hello' '^err not allowed$'
+expect_as operator status '^err not allowed$'
+expect_as operator 'start late' '^err not allowed$'
+expect_as operator 'start hello' '^ok [0-9a-f-]+$'
+expect_as operator 'stop hello' '^ok$'
+
+# --- children, as admin (v0's checks)
+expect list $'^ok 1\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped$'
 expect 'start hello' '^ok [0-9a-f-]+$'
 expect list $'^ok 1\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running$'
 expect 'start hello' '^err hello is already running'
 expect 'stop hello' '^ok$'
-expect list $'^ok 1\n[0-9a-f-]+ hello [^ ]+ stopped$'
 expect 'stop hello' '^err no running child named hello$'
 expect 'start early' '^ok [0-9a-f-]+$'
 for _ in $(seq 1 20); do ask list | grep -q ' early .* died$' && break; sleep 0.5; done
@@ -87,6 +119,36 @@ expect 'start notcp' '^err the manifest must say where it may listen'
 expect 'start noruntime' '^err the manifest must say its runtime grant'
 expect list $'^ok 3\n'   # the refused ones never started
 expect 'restart' '^err unknown command'
-grep -q "root: start hello .* asked by 127.0.0.1:" "$dir/log" || fail "a start isn't logged with its connection"
-grep -q "root: stop hello .* asked by 127.0.0.1:" "$dir/log" || fail "a stop isn't logged with its connection"
+grep -q "root: start hello .* asked by operator$" "$dir/log" || fail "a start isn't logged with its key"
+grep -q "root: stop hello .* asked by admin$" "$dir/log" || fail "a stop isn't logged with its key"
+grep -q "root: reader: start hello -> err not allowed$" "$dir/log" || fail "a refused command isn't logged"
+grep -q "root: connection .* authenticated as reader$" "$dir/log" || fail "an auth isn't logged with its key"
+
+# --- the way in
+got=$(askas admin --pin 0000000000000000000000000000000000000000000000000000000000000000 -- status)
+[[ $got =~ "doesn't match the pin" ]] || fail "a wrong pin wasn't refused: $got"
+echo "ok: a wrong pin -> refused by the client"
+got=$(askas stranger -- status)
+[ "$got" = "err denied" ] || fail "an unknown key got '$got'"
+echo "ok: an unknown key -> err denied"
+got=$("$client" --host testhost --connect "127.0.0.1:$port" --pin "$pin" --key "$dir/stranger.key" --as admin status 2>&1 || true)
+[ "$got" = "err denied" ] || fail "a wrong signature for admin got '$got'"
+echo "ok: a wrong signature -> err denied"
+got=$(echo status | timeout 10 openssl s_client -quiet -connect "127.0.0.1:$port" 2>/dev/null || true)
+[[ $got =~ ^root\ 1\ challenge\ [0-9a-f]{64}$'\n'err\ protocol$ ]] || fail "a line before auth got '$got'"
+echo "ok: a line before auth -> err protocol, closed"
+got=$(sleep 5 | timeout 10 openssl s_client -quiet -connect "127.0.0.1:$port" 2>/dev/null || true)
+[[ $got =~ err\ timeout$ ]] || fail "a silent client got '$got'"
+echo "ok: no auth in time -> err timeout, closed"
+got=$( (exec 3<>"/dev/tcp/127.0.0.1/$port"; printf 'status\n' >&3; timeout 12 cat <&3) 2>/dev/null | tr -d '\0' || true)
+[[ $got =~ (root|ok|err) ]] && fail "plain TCP got an answer: '$got'"
+echo "ok: plain TCP -> no answer (the handshake fails), closed"
+grep -q "root: connection .* closed: denied (name stranger)" "$dir/log" || fail "a denial isn't logged"
+
+# --- the limit: 5 failed auths a minute from one address (2 so far); then even a good key waits
+for _ in 1 2 3; do askas stranger -- status >/dev/null; done
+got=$(askas admin -- status)
+[ "$got" = "err limited" ] || fail "after 5 failed auths a good key got '$got', wanted err limited"
+echo "ok: 5 failed auths -> err limited"
+grep -q "root: connection .* refused: limited" "$dir/log" || fail "a limited connection isn't logged"
 echo "root: all checks passed"

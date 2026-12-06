@@ -26,17 +26,24 @@
           cp target/wasm32-unknown-unknown/release/*.wasm $out/${name}
         '';
       };
-      # the actor; test-child/ is its own crate (its own [workspace]), so it isn't built here. The
-      # cargo sources only, and no .github (cleanCargoSource keeps directories, empty or not), so
-      # the source, and with it the wasm's store path, changes only with the code
+      # the actor; test-child/ and client/ are crates of their own (their own [workspace]), so
+      # they aren't built here. The cargo sources only, without .github (cleanCargoSource keeps
+      # directories, empty or not) or client/, so the wasm's store path changes only with its code
       rootWasm = wasm
         (pkgs.lib.cleanSourceWith {
           src = craneLib.cleanCargoSource ./.;
-          filter = path: type: builtins.baseNameOf path != ".github";
+          filter = path: type: !(builtins.elem (builtins.baseNameOf path) [ ".github" "client" ]);
         })
         "root.wasm";
       # root/test.sh's child: stays up, ends at once, or ends a second later
       testChild = wasm (craneLib.cleanCargoSource ./test-child) "child.wasm";
+      # the client, native: `root` (client/src/main.rs)
+      client = craneLib.buildPackage {
+        src = craneLib.cleanCargoSource ./client;
+        strictDeps = true;
+        doCheck = false;
+        meta.mainProgram = "root";
+      };
       # what a host installs: the wasm, its sha256, and the manifest (package = "@ROOT_WASM@", for
       # the host to fill in with where it puts the wasm)
       root = pkgs.runCommand "root" { } ''
@@ -50,19 +57,20 @@
       packages.${system} = {
         inherit root;
         default = root;
+        inherit client;
         # the bare build, for a host that installs the wasm itself: its store path changes only
         # when the wasm's sources or toolchain do, so a host restarts root only then
         root-wasm = rootWasm;
         theater = theater.packages.${system}.theater;
       };
 
-      # the actor under plain `theater spawn` (the pinned theater), driven over its control port:
-      # status, start, list, stop, deaths, refusals; no VM, so it's quick
+      # the actor under plain `theater spawn` (the pinned theater), driven by the client over TLS:
+      # the way in (keys, pins, refusals, deadlines, the limit), rights, the children; no VM, quick
       checks.${system}.default = pkgs.runCommand "root-test"
-        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep ]; } ''
+        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep openssl ]; } ''
         export HOME=$TMPDIR
         bash ${./test.sh} ${theater.packages.${system}.theater}/bin/theater ${root}/root.wasm \
-          ${testChild}/child.wasm 7900 ${./manifest.toml}
+          ${testChild}/child.wasm ${client}/bin/root 7900 ${./manifest.toml}
         touch $out
       '';
     };

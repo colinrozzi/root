@@ -1,30 +1,48 @@
-//! `root` — the host's root actor (host/README.md; doc/one-daemon; ticket 0294, v0).
+//! `root` — a host's root actor (README.md; doc/one-daemon; tickets 0294, 0297, 0298).
 //!
 //! The only actor with runtime rights. It starts and stops the host's services,
 //! each from a manifest in one root-owned directory, records how they end, and
 //! reports the machine. It runs no app itself.
 //!
-//! It answers a line protocol on a loopback control port (127.0.0.1:7900 in
-//! its manifest), one command per line:
+//! It has one listener, TLS only (the tcp handler's server_tls, implicit TLS),
+//! and every connection authenticates before anything else (v1, 0298):
+//!
+//! ```text
+//! server  root 1 challenge <nonce: 64 hex>
+//! client  auth <name> <signature: 128 hex>
+//! server  ok <name> <rights>          or  err denied, and it closes
+//! ```
+//!
+//! The signature is the key's ed25519 signature over
+//! `root-auth-v1\n<host name>\n<cert sha256: 64 hex>\n<nonce>`: bound to this
+//! host and this certificate as well as the fresh nonce, so a signature can't be
+//! relayed to another server or replayed (lux). The key is looked up by name in
+//! the allowlist, a root-owned file of `NAME PUBKEY-HEX RIGHT...` lines. Before
+//! a good `auth`, any other line gets `err protocol` and the connection closes.
+//! After it, one command per line, each checked against the key's rights:
 //!
 //! ```text
 //! status        ok uptime_s=.. load=1m,5m,15m mem_total_kb=.. mem_available_kb=.. disk_total_kb=.. disk_used_kb=.. disk_avail_kb=..
 //! list          ok <n>, then n lines: <id> <name> <manifest> <state>   (state: running, stopped or died)
+//! logs          ok <n>, then root's last n log lines
 //! start NAME    ok <id>   starts <manifests>/<NAME>.toml; NAME is [a-z0-9-]{1,32}
 //! stop NAME     ok        stops the running child NAME
 //! ```
 //!
-//! Anything that fails answers `err <why>` on one line. There is no signing in
-//! v0: the port is loopback only, and the host lets only the admin's uid reach
-//! it (an nftables rule, ticket 0295), so the log names the connection a start
-//! or stop came from and the host vouches for who is behind it (lux). A start
-//! names a child by NAME only, never a path, so it can run only what the
-//! root-owned manifest directory holds.
+//! Rights: `read` (status, list, logs), `start:NAME` or `start:*`, `stop:NAME`
+//! or `stop:*`, `admin` (all of them). A command a key isn't granted gets
+//! `err not allowed`; anything that fails answers `err <why>` on one line.
 //!
-//! Its own manifest grants exactly this: the runtime `children` capability
-//! (spawn, and stop only what it spawned), the filesystem read-only at /proc,
-//! `df` as its one program, and a listen on the control port. A child's grants
-//! narrow from these.
+//! Limits: 10 s from the TLS handshake to a good `auth`, 300 s idle after it,
+//! 16 connections, 1 KiB a line, and 5 failed `auth`s a minute from one source
+//! address, after which it answers `err limited` and closes. Every connection,
+//! its key's name, and each command and its outcome are logged.
+//!
+//! Its own manifest grants exactly what this needs: the runtime `children`
+//! capability (spawn, and stop only what it spawned), the filesystem read-only
+//! on /proc, the manifest directory, the allowlist and its certificate (not its
+//! key), `df` as its one program, and its one listen. A child's grants narrow
+//! from these.
 
 #![no_std]
 extern crate alloc;
@@ -35,7 +53,9 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use ed25519_dalek::{Signature, VerifyingKey};
 use packr_guest::{export, import, pack_types, Value, ValueType};
+use sha2::{Digest, Sha256};
 
 packr_guest::setup_guest!();
 
@@ -126,6 +146,13 @@ pack_types! {
         theater:simple/lifecycle {
             monitor: func(subject: string) -> result<_, string>,
         }
+        theater:simple/random {
+            random-bytes: func(len: u32) -> result<list<u8>, string>,
+        }
+        theater:simple/timer {
+            set-interval: func(name: string, interval-ms: u64) -> result<string, string>,
+            now: func() -> u64,
+        }
     }
     exports {
         theater:simple/actor.init: func(config: value) -> result<_, string>,
@@ -133,11 +160,12 @@ pack_types! {
         theater:simple/tcp-client.on-data: func(connection-id: string, data: list<u8>) -> result<_, string>,
         theater:simple/tcp-client.on-close: func(connection-id: string, reason: string) -> result<_, string>,
         theater:simple/lifecycle-handlers.handle-actor-event: func(subject: string, event-type: string, data: list<u8>) -> result<_, string>,
+        theater:simple/timer.handle-tick: func(name: string) -> result<_, string>,
     }
 }
 
 #[import(module = "theater:simple/self", name = "log")]
-fn log(msg: String);
+fn host_log(msg: String);
 
 #[import(module = "theater:simple/tcp", name = "listen")]
 fn tcp_listen(address: String) -> Value;
@@ -172,16 +200,82 @@ fn runtime_stop_actor(id: String) -> Value;
 #[import(module = "theater:simple/lifecycle", name = "monitor")]
 fn lifecycle_monitor(subject: String) -> Value;
 
-// ── state ────────────────────────────────────────────────────────────────────
+#[import(module = "theater:simple/random", name = "random-bytes")]
+fn random_bytes(len: u32) -> Value;
 
-/// Settings from the manifest's `initial_state`, one `key=value` per line.
-const DEFAULT_LISTEN: &str = "127.0.0.1:7900";
-const DEFAULT_MANIFESTS: &str = "/etc/host/manifests";
+#[import(module = "theater:simple/timer", name = "set-interval")]
+fn timer_set_interval(name: String, interval_ms: u64) -> Value;
+
+#[import(module = "theater:simple/timer", name = "now")]
+fn timer_now() -> u64;
+
+// ── settings ─────────────────────────────────────────────────────────────────
+
+/// Read from the manifest's `initial_state`, one `key=value` per line.
+struct Settings {
+    listen: String,
+    /// The host's name, as a client names it: signed, so a signature for one
+    /// host is worthless on another.
+    host: String,
+    manifests: String,
+    allowlist: String,
+    /// The TLS certificate the tcp handler serves (the same path as its
+    /// server_tls cert): its sha256 is signed too. Root never reads the key.
+    cert: String,
+    auth_timeout_ms: u64,
+    idle_timeout_ms: u64,
+}
+
+const MAX_CONNS: usize = 16;
 /// A line longer than this closes the connection.
-const MAX_LINE: usize = 4096;
+const MAX_LINE: usize = 1024;
+/// Failed `auth`s allowed from one source address in FAIL_WINDOW_MS.
+const MAX_FAILS: u32 = 5;
+const FAIL_WINDOW_MS: u64 = 60_000;
 /// Ended children kept in `list` (the oldest go first); running ones are never dropped.
 const MAX_ENDED: usize = 32;
+/// Log lines `logs` can show.
+const MAX_LOGS: usize = 200;
 const DF_TIMEOUT_MS: u64 = 5_000;
+const TICK_MS: u64 = 1_000;
+const CONTEXT: &str = "root-auth-v1";
+
+// ── state ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, PartialEq)]
+enum Right {
+    Read,
+    /// `None` is `*`: any child.
+    Start(Option<String>),
+    Stop(Option<String>),
+    Admin,
+}
+
+struct Key {
+    name: String,
+    key: VerifyingKey,
+    rights: Vec<Right>,
+    /// As written in the allowlist, for `ok <name> <rights>`.
+    rights_text: String,
+}
+
+enum ConnState {
+    /// Sent the challenge with this nonce (hex); nothing but `auth` is taken.
+    Challenged { nonce: String },
+    /// Authenticated as the key at this index of `keys`.
+    Authed { key: usize },
+}
+
+struct Conn {
+    id: String,
+    peer: String,
+    buf: Vec<u8>,
+    state: ConnState,
+    /// When it connected (for the auth deadline) and when it last sent a line
+    /// (for the idle one), in the timer's ms.
+    since: u64,
+    last: u64,
+}
 
 struct Child {
     name: String,
@@ -191,16 +285,15 @@ struct Child {
     state: &'static str,
 }
 
-struct Conn {
-    id: String,
-    peer: String,
-    buf: Vec<u8>,
-}
-
 struct Root {
-    manifests: String,
+    settings: Settings,
+    keys: Vec<Key>,
+    cert_sha256: String,
     children: Vec<Child>,
     conns: Vec<Conn>,
+    /// Failed `auth`s by source address: (address, window start, count).
+    fails: Vec<(String, u64, u32)>,
+    logs: Vec<String>,
 }
 
 /// The actor's state. A module is single-threaded and an export runs to the
@@ -212,6 +305,17 @@ static STATE: Cell = Cell(UnsafeCell::new(None));
 
 fn root() -> &'static mut Root {
     unsafe { (*STATE.0.get()).as_mut().expect("root: state read before init") }
+}
+
+/// A log line, also kept for `logs`.
+fn log(msg: String) {
+    if let Some(r) = unsafe { (*STATE.0.get()).as_mut() } {
+        if r.logs.len() >= MAX_LOGS {
+            r.logs.remove(0);
+        }
+        r.logs.push(msg.clone());
+    }
+    host_log(msg);
 }
 
 // ── values ───────────────────────────────────────────────────────────────────
@@ -280,49 +384,226 @@ fn one_line(s: &str) -> String {
     s.trim().chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
 
+fn hex(b: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(D[(x >> 4) as usize] as char);
+        s.push(D[(x & 15) as usize] as char);
+    }
+    s
+}
+
+/// Lowercase hex of exactly N bytes, or None.
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let s = s.as_bytes();
+    if s.len() != N * 2 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = (digit(s[2 * i])? << 4) | digit(s[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        acc = (acc << 6) | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 // ── init ─────────────────────────────────────────────────────────────────────
 
 #[export(name = "theater:simple/actor.init")]
 fn init(config: Value) -> Value {
-    let mut listen = String::from(DEFAULT_LISTEN);
-    let mut manifests = String::from(DEFAULT_MANIFESTS);
-    if let Value::String(s) = &config {
-        for line in s.lines() {
-            match line.trim().split_once('=') {
-                Some(("listen", v)) => listen = v.trim().to_string(),
-                Some(("manifests", v)) => manifests = v.trim().trim_end_matches('/').to_string(),
+    match start_up(config) {
+        Ok(()) => ok_unit(),
+        Err(e) => {
+            host_log(format!("root: not starting: {}", e));
+            err_value(format!("root: {}", e))
+        }
+    }
+}
+
+/// Settings, the allowlist and the certificate's hash, then the listener. Any
+/// of them wrong and root doesn't start: no allowlist, no way in (fail closed).
+fn start_up(config: Value) -> Result<(), String> {
+    let mut s = Settings {
+        listen: String::new(),
+        host: String::new(),
+        manifests: String::from("/etc/host/manifests"),
+        allowlist: String::new(),
+        cert: String::new(),
+        auth_timeout_ms: 10_000,
+        idle_timeout_ms: 300_000,
+    };
+    if let Value::String(text) = &config {
+        for line in text.lines() {
+            let Some((k, v)) = line.trim().split_once('=') else { continue };
+            let v = v.trim().to_string();
+            match k.trim() {
+                "listen" => s.listen = v,
+                "host" => s.host = v,
+                "manifests" => s.manifests = v.trim_end_matches('/').to_string(),
+                "allowlist" => s.allowlist = v,
+                "cert" => s.cert = v,
+                "auth_timeout_ms" => s.auth_timeout_ms = v.parse().map_err(|_| String::from("auth_timeout_ms isn't a number"))?,
+                "idle_timeout_ms" => s.idle_timeout_ms = v.parse().map_err(|_| String::from("idle_timeout_ms isn't a number"))?,
                 _ => {}
             }
         }
     }
-    unsafe {
-        *STATE.0.get() = Some(Root { manifests, children: Vec::new(), conns: Vec::new() });
-    }
-    match res(tcp_listen(listen.clone())) {
-        Ok(_) => {
-            log(format!("root: listening on {}, manifests from {}", listen, root().manifests));
-            ok_unit()
+    for (k, v) in [("listen", &s.listen), ("host", &s.host), ("allowlist", &s.allowlist), ("cert", &s.cert)] {
+        if v.is_empty() || v.starts_with('@') {
+            return Err(format!("initial_state must set {} (it's {:?})", k, v));
         }
-        Err(e) => err_value(format!("root: listen on {} failed: {}", listen, e)),
     }
+    let keys = parse_allowlist(&read_file(&s.allowlist).map_err(|e| format!("allowlist {}: {}", s.allowlist, e))?)?;
+    let cert_sha256 = cert_sha256(&read_file(&s.cert).map_err(|e| format!("cert {}: {}", s.cert, e))?)?;
+    unsafe {
+        *STATE.0.get() = Some(Root {
+            settings: s,
+            keys,
+            cert_sha256,
+            children: Vec::new(),
+            conns: Vec::new(),
+            fails: Vec::new(),
+            logs: Vec::new(),
+        });
+    }
+    let r = root();
+    res(tcp_listen(r.settings.listen.clone())).map_err(|e| format!("listen on {}: {}", r.settings.listen, e))?;
+    res(timer_set_interval(String::from("sweep"), TICK_MS)).map_err(|e| format!("timer: {}", e))?;
+    let names: Vec<&str> = r.keys.iter().map(|k| k.name.as_str()).collect();
+    log(format!(
+        "root: listening on {} (TLS) as host {}, cert sha256 {}, keys: {}; manifests from {}",
+        r.settings.listen,
+        r.settings.host,
+        r.cert_sha256,
+        if names.is_empty() { String::from("none") } else { names.join(" ") },
+        r.settings.manifests
+    ));
+    Ok(())
 }
 
-// ── the control port ─────────────────────────────────────────────────────────
+/// `NAME PUBKEY-HEX RIGHT...` per line; blank lines and `#` comments skipped.
+/// A line that doesn't parse stops root from starting.
+fn parse_allowlist(text: &str) -> Result<Vec<Key>, String> {
+    let mut keys: Vec<Key> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = |why: &str| format!("allowlist line {}: {}", n + 1, why);
+        let mut words = line.split_whitespace();
+        let name = words.next().unwrap_or("");
+        if !valid_name(name) {
+            return Err(bad("a key's name is [a-z0-9-]{1,32}"));
+        }
+        if keys.iter().any(|k| k.name == name) {
+            return Err(bad("a name appears twice"));
+        }
+        let key = unhex::<32>(words.next().unwrap_or(""))
+            .and_then(|b| VerifyingKey::from_bytes(&b).ok())
+            .ok_or_else(|| bad("the public key is 64 lowercase hex, an ed25519 key"))?;
+        let mut rights = Vec::new();
+        let mut texts = Vec::new();
+        for w in words {
+            let right = match w {
+                "read" => Right::Read,
+                "admin" => Right::Admin,
+                _ => match w.split_once(':') {
+                    Some(("start", "*")) => Right::Start(None),
+                    Some(("stop", "*")) => Right::Stop(None),
+                    Some(("start", c)) if valid_name(c) => Right::Start(Some(c.to_string())),
+                    Some(("stop", c)) if valid_name(c) => Right::Stop(Some(c.to_string())),
+                    _ => return Err(bad("a right is read, start:NAME, start:*, stop:NAME, stop:* or admin")),
+                },
+            };
+            rights.push(right);
+            texts.push(w);
+        }
+        if rights.is_empty() {
+            return Err(bad("a key needs at least one right"));
+        }
+        keys.push(Key { name: name.to_string(), key, rights, rights_text: texts.join(",") });
+    }
+    Ok(keys)
+}
 
+/// The sha256 of the PEM certificate's DER: what a client pins.
+fn cert_sha256(pem: &str) -> Result<String, String> {
+    let begin = "-----BEGIN CERTIFICATE-----";
+    let start = pem.find(begin).ok_or("no certificate in it")? + begin.len();
+    let end = pem[start..].find("-----END CERTIFICATE-----").ok_or("an unfinished certificate")? + start;
+    let der = base64_decode(&pem[start..end]).ok_or("bad base64")?;
+    Ok(hex(&Sha256::digest(&der)))
+}
+
+// ── connections ──────────────────────────────────────────────────────────────
+
+/// A connection, after the tcp handler's TLS handshake (bounded by its own
+/// 10 s deadline, in its own task). Over the limit, or from an address that
+/// failed too often, it's told so and closed; otherwise it gets a challenge.
 #[export(name = "theater:simple/tcp-client.handle-connection")]
 fn handle_connection(connection_id: String) -> Value {
     if let Err(e) = res(tcp_activate(connection_id.clone())) {
         return err_value(format!("activate: {}", e));
     }
-    if let Err(e) = res(tcp_set_active(connection_id.clone(), String::from("active"))) {
-        let _ = tcp_close(connection_id);
-        return err_value(format!("set-active: {}", e));
-    }
     let peer = match res(tcp_peer_address(connection_id.clone())) {
         Ok(Value::String(p)) => p,
         _ => String::from("?"),
     };
-    root().conns.push(Conn { id: connection_id, peer, buf: Vec::new() });
+    let r = root();
+    let now = timer_now();
+    if r.conns.len() >= MAX_CONNS {
+        log(format!("root: connection {} from {} refused: busy", connection_id, peer));
+        refuse(&connection_id, "err busy");
+        return ok_unit();
+    }
+    if limited(source(&peer), now) {
+        log(format!("root: connection {} from {} refused: limited", connection_id, peer));
+        refuse(&connection_id, "err limited");
+        return ok_unit();
+    }
+    let nonce = match res(random_bytes(32)) {
+        Ok(v) if bytes(&v).len() == 32 => hex(&bytes(&v)),
+        _ => {
+            log(format!("root: connection {} from {} refused: no randomness", connection_id, peer));
+            refuse(&connection_id, "err internal");
+            return ok_unit();
+        }
+    };
+    if let Err(e) = res(tcp_set_active(connection_id.clone(), String::from("active"))) {
+        let _ = tcp_close(connection_id);
+        return err_value(format!("set-active: {}", e));
+    }
+    log(format!("root: connection {} from {}", connection_id, peer));
+    reply(&connection_id, &format!("root 1 challenge {}", nonce));
+    r.conns.push(Conn { id: connection_id, peer, buf: Vec::new(), state: ConnState::Challenged { nonce }, since: now, last: now });
     ok_unit()
 }
 
@@ -336,20 +617,31 @@ fn on_data(connection_id: String, data: Vec<u8>) -> Value {
         let conn = &mut root().conns[i];
         let Some(nl) = conn.buf.iter().position(|b| *b == b'\n') else {
             if conn.buf.len() > MAX_LINE {
-                reply(&connection_id, "err line too long");
-                let _ = tcp_close(connection_id.clone());
-                root().conns.remove(i);
+                drop_conn(i, "err too long", "line too long");
             }
             return ok_unit();
         };
+        if nl > MAX_LINE {
+            drop_conn(i, "err too long", "line too long");
+            return ok_unit();
+        }
         let line: Vec<u8> = conn.buf.drain(..=nl).collect();
-        let peer = conn.peer.clone();
         let text = String::from_utf8_lossy(&line).trim().to_string();
+        conn.last = timer_now();
         if text.is_empty() {
             continue;
         }
-        let answer = command(&text, &connection_id, &peer);
-        reply(&connection_id, &answer);
+        let keep = match conn.state {
+            ConnState::Challenged { .. } => authenticate(i, &text),
+            ConnState::Authed { key } => {
+                let answer = command(&text, key);
+                reply(&connection_id, &answer);
+                true
+            }
+        };
+        if !keep {
+            return ok_unit();
+        }
     }
 }
 
@@ -359,28 +651,137 @@ fn on_close(connection_id: String, _reason: String) -> Value {
     ok_unit()
 }
 
+/// The only line taken before auth: `auth NAME SIG`. Anything else, an unknown
+/// name or a bad signature closes the connection, the last two counted against
+/// its source address. -> whether the connection stays.
+fn authenticate(i: usize, line: &str) -> bool {
+    let r = root();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let ["auth", name, sig] = words.as_slice() else {
+        drop_conn(i, "err protocol", "a line before auth");
+        return false;
+    };
+    let ConnState::Challenged { nonce } = &r.conns[i].state else { return false };
+    let message = format!("{}\n{}\n{}\n{}", CONTEXT, r.settings.host, r.cert_sha256, nonce);
+    let found = r.keys.iter().position(|k| k.name == *name);
+    let good = match (found, unhex::<64>(sig)) {
+        (Some(k), Some(s)) => r.keys[k].key.verify_strict(message.as_bytes(), &Signature::from_bytes(&s)).is_ok(),
+        _ => false,
+    };
+    let conn = &r.conns[i];
+    match (found, good) {
+        (Some(k), true) => {
+            log(format!("root: connection {} from {} authenticated as {}", conn.id, conn.peer, r.keys[k].name));
+            let answer = format!("ok {} {}", r.keys[k].name, r.keys[k].rights_text);
+            let id = conn.id.clone();
+            r.conns[i].state = ConnState::Authed { key: k };
+            reply(&id, &answer);
+            true
+        }
+        _ => {
+            let shown = if valid_name(name) { *name } else { "?" };
+            fail(source(&conn.peer).to_string(), timer_now());
+            drop_conn(i, "err denied", &format!("denied (name {})", shown));
+            false
+        }
+    }
+}
+
+/// Send a last line, close, forget the connection, and log why.
+fn drop_conn(i: usize, answer: &str, why: &str) {
+    let conn = root().conns.remove(i);
+    log(format!("root: connection {} from {} closed: {}", conn.id, conn.peer, why));
+    refuse(&conn.id, answer);
+}
+
+fn refuse(connection_id: &str, answer: &str) {
+    reply(connection_id, answer);
+    let _ = tcp_close(connection_id.to_string());
+}
+
 fn reply(connection_id: &str, answer: &str) {
     let mut out = answer.as_bytes().to_vec();
     out.push(b'\n');
     let _ = tcp_send(connection_id.to_string(), out);
 }
 
-fn command(line: &str, conn: &str, peer: &str) -> String {
-    let mut words = line.split_whitespace();
-    let verb = words.next().unwrap_or("");
-    let args: Vec<&str> = words.collect();
-    match (verb, args.as_slice()) {
-        ("status", []) => status(),
-        ("list", []) => list(),
-        ("start", [name]) => start(name, conn, peer),
-        ("stop", [name]) => stop(name, conn, peer),
-        ("status" | "list", _) => String::from("err takes no arguments"),
-        ("start" | "stop", _) => format!("err usage: {} NAME", verb),
-        _ => String::from("err unknown command (status, list, start NAME, stop NAME)"),
+/// The address part of a peer `ip:port` (or `[v6]:port`).
+fn source(peer: &str) -> &str {
+    peer.rsplit_once(':').map(|(a, _)| a).unwrap_or(peer)
+}
+
+fn fail(addr: String, now: u64) {
+    let r = root();
+    match r.fails.iter_mut().find(|f| f.0 == addr) {
+        Some(f) if now.saturating_sub(f.1) < FAIL_WINDOW_MS => f.2 += 1,
+        Some(f) => *f = (addr, now, 1),
+        None => r.fails.push((addr, now, 1)),
     }
 }
 
-// ── status ───────────────────────────────────────────────────────────────────
+fn limited(addr: &str, now: u64) -> bool {
+    root().fails.iter().any(|f| f.0 == addr && now.saturating_sub(f.1) < FAIL_WINDOW_MS && f.2 >= MAX_FAILS)
+}
+
+/// Each second: close connections past their auth deadline or idle too long,
+/// and forget failure windows that have passed.
+#[export(name = "theater:simple/timer.handle-tick")]
+fn handle_tick(_name: String) -> Value {
+    let now = timer_now();
+    let r = root();
+    let mut i = 0;
+    while i < r.conns.len() {
+        let c = &r.conns[i];
+        match c.state {
+            ConnState::Challenged { .. } if now.saturating_sub(c.since) > r.settings.auth_timeout_ms => {
+                drop_conn(i, "err timeout", "no auth in time")
+            }
+            ConnState::Authed { .. } if now.saturating_sub(c.last) > r.settings.idle_timeout_ms => drop_conn(i, "err idle", "idle"),
+            _ => i += 1,
+        }
+    }
+    r.fails.retain(|f| now.saturating_sub(f.1) < FAIL_WINDOW_MS);
+    ok_unit()
+}
+
+// ── commands ─────────────────────────────────────────────────────────────────
+
+fn allowed(key: &Key, verb: &str, arg: Option<&str>) -> bool {
+    key.rights.iter().any(|r| match (r, verb) {
+        (Right::Admin, _) => true,
+        (Right::Read, "status" | "list" | "logs") => true,
+        (Right::Start(None), "start") | (Right::Stop(None), "stop") => true,
+        (Right::Start(Some(c)), "start") | (Right::Stop(Some(c)), "stop") => arg == Some(c.as_str()),
+        _ => false,
+    })
+}
+
+fn command(line: &str, key: usize) -> String {
+    let mut words = line.split_whitespace();
+    let verb = words.next().unwrap_or("");
+    let args: Vec<&str> = words.collect();
+    let k = &root().keys[key];
+    let name = k.name.clone();
+    let answer = match (verb, args.as_slice()) {
+        ("status" | "list" | "logs", []) if !allowed(k, verb, None) => String::from("err not allowed"),
+        ("start" | "stop", [child]) if !allowed(k, verb, Some(child)) => String::from("err not allowed"),
+        ("status", []) => status(),
+        ("list", []) => list(),
+        ("logs", []) => logs(),
+        ("start", [child]) => start(child, &name),
+        ("stop", [child]) => stop(child, &name),
+        ("status" | "list" | "logs", _) => String::from("err takes no arguments"),
+        ("start" | "stop", _) => format!("err usage: {} NAME", verb),
+        _ => String::from("err unknown command (status, list, logs, start NAME, stop NAME)"),
+    };
+    let shown = match (verb, args.as_slice()) {
+        ("status" | "list" | "logs", _) => String::from(verb),
+        ("start" | "stop", [child]) if valid_name(child) => format!("{} {}", verb, child),
+        _ => String::from("(a bad command)"),
+    };
+    log(format!("root: {}: {} -> {}", name, shown, answer.lines().next().unwrap_or("")));
+    answer
+}
 
 fn status() -> String {
     let mut out = String::from("ok");
@@ -407,6 +808,16 @@ fn status() -> String {
     match disk() {
         Ok((total, used, avail)) => out.push_str(&format!(" disk_total_kb={} disk_used_kb={} disk_avail_kb={}", total, used, avail)),
         Err(e) => out.push_str(&format!(" disk_error={}", one_word(&e))),
+    }
+    out
+}
+
+fn logs() -> String {
+    let r = root();
+    let mut out = format!("ok {}", r.logs.len());
+    for l in &r.logs {
+        out.push('\n');
+        out.push_str(&one_line(l));
     }
     out
 }
@@ -472,12 +883,12 @@ fn list() -> String {
     out
 }
 
-/// A child's name: [a-z0-9-]{1,32}, so it can't name a path, `..` or a dot-file (lux).
+/// A child's or key's name: [a-z0-9-]{1,32}, so it can't name a path, `..` or a dot-file (lux).
 fn valid_name(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn start(name: &str, conn: &str, peer: &str) -> String {
+fn start(name: &str, by: &str) -> String {
     if !valid_name(name) {
         return String::from("err a name is [a-z0-9-]{1,32}");
     }
@@ -485,8 +896,8 @@ fn start(name: &str, conn: &str, peer: &str) -> String {
     if let Some(c) = r.children.iter().find(|c| c.name == name && c.state == "running") {
         return format!("err {} is already running as {}", name, c.id);
     }
-    let manifest = format!("{}/{}.toml", r.manifests, name);
-    log(format!("root: start {} ({}) asked by {} on connection {}", name, manifest, peer, conn));
+    let manifest = format!("{}/{}.toml", r.settings.manifests, name);
+    log(format!("root: start {} ({}) asked by {}", name, manifest, by));
     let text = match read_file(&manifest) {
         Ok(t) => t,
         Err(e) => {
@@ -526,9 +937,9 @@ fn start(name: &str, conn: &str, peer: &str) -> String {
 /// A child keeps every grant of root's that its manifest leaves out (theater
 /// narrows on spawn from the spawner's set), so a manifest must say what it
 /// gets of the two that matter most: a tcp handler with its own
-/// `allowed_listen` (else it may listen on the control port), and a runtime
-/// policy (lux, da6c7207). A line scan, not a TOML parser: the manifests are
-/// root's and reviewed, and this only catches an omission.
+/// `allowed_listen` (else it may listen where root does), and a runtime policy
+/// (lux, da6c7207). A line scan, not a TOML parser: the manifests are root's
+/// and reviewed, and this only catches an omission.
 fn explicit(text: &str) -> Result<(), String> {
     let mut table = String::new();
     let mut in_string = false;
@@ -582,7 +993,7 @@ fn explicit(text: &str) -> Result<(), String> {
     }
 }
 
-fn stop(name: &str, conn: &str, peer: &str) -> String {
+fn stop(name: &str, by: &str) -> String {
     if !valid_name(name) {
         return String::from("err a name is [a-z0-9-]{1,32}");
     }
@@ -591,7 +1002,7 @@ fn stop(name: &str, conn: &str, peer: &str) -> String {
         return format!("err no running child named {}", name);
     };
     let id = r.children[i].id.clone();
-    log(format!("root: stop {} ({}) asked by {} on connection {}", name, id, peer, conn));
+    log(format!("root: stop {} ({}) asked by {}", name, id, by));
     match res(runtime_stop_actor(id.clone())) {
         Ok(_) => {
             r.children[i].state = "stopped";
