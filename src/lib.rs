@@ -229,10 +229,10 @@ struct Settings {
 const MAX_CONNS: usize = 16;
 /// A line longer than this closes the connection.
 const MAX_LINE: usize = 1024;
-/// Failed `auth`s allowed from one source address in FAIL_WINDOW_MS.
+/// Failed `auth`s allowed from one source (an IPv4 address, an IPv6 /64) in FAIL_WINDOW_MS.
 const MAX_FAILS: u32 = 5;
 const FAIL_WINDOW_MS: u64 = 60_000;
-/// Source addresses with failures tracked at once. Each needs a handshake and a
+/// Sources with failures tracked at once. Each needs a handshake and a
 /// failed auth, but distinct addresses are cheap (IPv6), so the list is capped:
 /// while it's full every new connection is limited, until the sweep frees it (lux).
 const MAX_FAIL_SOURCES: usize = 1024;
@@ -588,7 +588,7 @@ fn handle_connection(connection_id: String) -> Value {
         refuse(&connection_id, "err busy");
         return ok_unit();
     }
-    if limited(source(&peer), now) {
+    if limited(&source(&peer), now) {
         log(format!("root: connection {} from {} refused: limited", connection_id, peer));
         refuse(&connection_id, "err limited");
         return ok_unit();
@@ -684,7 +684,7 @@ fn authenticate(i: usize, line: &str) -> bool {
         }
         _ => {
             let shown = if valid_name(name) { *name } else { "?" };
-            fail(source(&conn.peer).to_string(), timer_now());
+            fail(source(&conn.peer), timer_now());
             drop_conn(i, "err denied", &format!("denied (name {})", shown));
             false
         }
@@ -709,9 +709,23 @@ fn reply(connection_id: &str, answer: &str) {
     let _ = tcp_send(connection_id.to_string(), out);
 }
 
-/// The address part of a peer `ip:port` (or `[v6]:port`).
-fn source(peer: &str) -> &str {
-    peer.rsplit_once(':').map(|(a, _)| a).unwrap_or(peer)
+/// Where failed auths are counted for a peer `ip:port` or `[v6]:port`: an IPv4
+/// address (an IPv4-mapped one too) by itself, an IPv6 address by its /64, since
+/// one host is usually given a whole /64 and could otherwise try from every
+/// address in it (lux). Anything unparsable counts as itself.
+fn source(peer: &str) -> String {
+    let addr = peer.rsplit_once(':').map(|(a, _)| a).unwrap_or(peer);
+    match addr.trim_start_matches('[').trim_end_matches(']').parse::<core::net::IpAddr>() {
+        Ok(core::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(core::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Err(_) => addr.to_string(),
+    }
 }
 
 fn fail(addr: String, now: u64) {
