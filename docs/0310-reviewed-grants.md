@@ -1,7 +1,8 @@
 # Each child gets exactly its reviewed grants (0310)
 
 A design for lux and colin, before any public listener (the gate, the front)
-starts under root. Status: proposed.
+starts under root. Status: lux agreed (354562da), with his answers and
+conditions folded in below; colin to approve.
 
 ## The problem
 
@@ -54,20 +55,16 @@ a Theater change, or one of the alternatives below.
 
 ## The proposal
 
-### In root's manifest
+### The table comes from the host, for root alone
 
-```toml
-[permission_policy.runtime]
-type = "restrict"
-config = { inspect = false, mutate = false, children = true, grants = "/etc/host/root/grants" }
+```sh
+theater spawn --grants /etc/host/root/grants /etc/host/root/manifest.toml
 ```
 
-`grants` names a file the **Theater process** reads (the host user can read
-it; root the actor never opens it). Only a manifest the host installs can set
-it, since an actor gets the runtime capability only by an explicit grant
-(default-deny), and a child can't widen its parent's. A child gets a table
-only by naming the same one in its own policy (restrict keeps a table only if
-both name the same path); otherwise none.
+The host gives the table to the Theater process, and it applies only to the
+actor that command starts: root. No manifest can name a table, so no child
+can ever hold one (lux: one less rule for review to miss). Root's manifest
+keeps `runtime` with `children = true` as today.
 
 ### The table
 
@@ -78,21 +75,32 @@ One line per reviewed manifest:
 ```
 
 The host generates it from the manifests it installs in /etc/host/manifests
-(nix: `builtins.hashString "sha256"` of each file's text), root-owned and
-read-only, in the same deploy. A manifest names its wasm by a store path, so
-the hash also pins the package. Removing a line stops future starts of that
-manifest (a running child runs on until stopped).
+(nix: `builtins.hashString "sha256"` of each file's text) in the same deploy.
+Removing a line stops future starts of that manifest (a running child runs on
+until stopped).
+
+- **It must be root's.** Theater reads it at each spawn and refuses a
+  reviewed spawn unless the file is owned by uid 0 and not group- or
+  other-writable, checked with lstat, and not a symlink, so the host user (and
+  anything running as it, root the actor included) can't edit it (lux). On
+  NixOS an /etc file is normally a symlink into the store, so host installs
+  the table as a copy (`environment.etc` with `mode = "0444"`).
+- **It pins the code too.** A reviewed manifest's `package` must be an
+  immutable /nix/store path; Theater refuses a reviewed spawn whose package is
+  outside the store, so the hash pins both the grants and the code that gets
+  them (lux).
 
 ### At spawn
 
 The runtime handler already resolves the manifest's text before it spawns
 (`load_manifest` in `theater-handler-runtime`). It:
 
-1. computes the sha256 of those exact bytes (a path or `inline:` text alike;
-   root spawns the inline text it checked, so the bytes are the file's);
-2. if the spawner's runtime grant names a table and the hash is in it (read
-   at each spawn, so a deploy needs no restart of root), marks the spawn
-   **reviewed**;
+1. computes the sha256 of those exact bytes, the same buffer it then parses,
+   never a second read (a path or `inline:` text alike; root spawns the
+   inline text it checked, so the bytes are the file's);
+2. if the spawner is the actor the table was given to and the hash is in the
+   table (read at each spawn, so a deploy needs no restart of root), and the
+   table and package pass the checks above, marks the spawn **reviewed**;
 3. otherwise spawns as today, narrowed from the spawner.
 
 A reviewed child is built the way a host-started actor is, from the host's
@@ -107,9 +115,9 @@ it doesn't grant itself in its manifest, it doesn't get.
 
 - **Permission policies:** `restrict` gives exactly the stated set; an
   omitted or `inherit` policy gives nothing (Disallow), runtime included.
-- **Handler configs without a permission entry** (tcp's and udp's
-  `allowed_listen` and `allowed_connect`, process's `allowed_programs`): an
-  omitted list means none, not any.
+- **Handler configs and grants that mean "absent = wide"** (tcp's and udp's
+  `allowed_listen` and `allowed_connect`, process's `allowed_programs`, the
+  store, message-server senders): omitted means none, not any (lux).
 
 So the explicit-block rule (each child manifest states every grant) becomes a
 property Theater enforces for reviewed children, not only a review check;
@@ -119,46 +127,48 @@ root keeps its own check too.
 
 Only what root itself uses: its one listen (7900, TLS), the filesystem read
 of /proc, the manifests, the allowlist and its certificate, `df`, random, a
-timer, lifecycle monitors, and `runtime` with `children` and `grants`. No
-service's grant ever appears in root's manifest.
+timer, lifecycle monitors, and `runtime` with `children`. No service's grant
+ever appears in root's manifest.
 
 ## Threats
 
 - **A compromised root** (a flaw on its public port): it can spawn only
-  what's in the table, each with its reviewed grants; anything else is
-  narrowed from root's small set. It can't edit the table (no write grant,
-  root-owned file), and it can't name another table (the table is in root's
-  own reviewed manifest).
+  what's in the table, each with its reviewed grants and its pinned package;
+  anything else is narrowed from root's small set. It can't edit the table
+  (uid 0's, checked at each spawn) or name another (the host passes it).
 - **A changed manifest file:** its hash no longer matches, so it starts
   narrowed from root, not with its old grants.
-- **A compromised child:** it gets no table unless its own reviewed manifest
-  names the same one (and a reviewer sees that), and it can't exceed its
+- **A compromised child:** it never holds a table, and it can't exceed its
   reviewed grants; its own children narrow from it as today.
 - **The table itself** is as trusted as the host repo's review: a reviewed
   manifest with too much is a review failure, as it is today.
 
 ## The work
 
-1. **Theater PR (colin):** `RuntimePermissions.grants: Option<PathBuf>`
-   (serde default, restrict semantics above); the runtime handler hashes the
-   manifest and checks the table; `spawn_actor` builds a reviewed child from
-   an empty base with the host's handlers and keeps its lineage; omitted
-   tcp/udp/process lists mean none for a reviewed child. Tests: a listed
-   manifest gets exactly its grants and more than its spawner has; an
-   unlisted one is narrowed as today; an omitted grant is none; a child can't
-   gain a table; a changed manifest falls back to narrowing.
+1. **Theater PR (colin):** `theater spawn --grants FILE`, given to the actor
+   it starts; the runtime handler hashes the buffer it parses, checks the
+   table (uid 0, not writable by others, no symlink) and the package (in the
+   store); `spawn_actor` builds a reviewed child from an empty base with the
+   host's handlers and keeps its lineage; for a reviewed child, omitted
+   tcp/udp/process lists, store and message-server senders mean none. Tests:
+   a listed manifest gets exactly its grants, including one its spawner lacks,
+   and loses it when one byte of the manifest changes; an unlisted one is
+   narrowed as today; an omitted grant is none; a child of a reviewed child is
+   narrowed from its parent; a table owned by the host user is refused; a
+   package outside the store is refused. (The uid-0 check takes a test seam,
+   since CI can't make a uid-0 file.)
 2. **root PR:** `grants` in root's manifest, root's grants trimmed to its own
    needs, README.
 3. **host PR:** generate the table from the installed manifests, install it
-   root-owned, and a VM test that a reviewed child gets a port root doesn't
-   hold and an unreviewed one doesn't.
+   as a uid-0 copy (not a store symlink), pass `--grants` in the unit, and a
+   VM test that a reviewed child gets a port root doesn't hold and an
+   unreviewed one doesn't.
 
-## Questions for colin and lux
+## Decided (lux, 354562da)
 
-- Hash the manifest's bytes, or trust by name in the table with the host
-  installing both? (Hash proposed: it binds the grant to the exact reviewed
-  text and package.)
-- An empty base for reviewed children (proposed), or root() narrowed by the
-  manifest (simpler, but an omission then grants everything)?
-- The table named in root's manifest (proposed), or given to the Theater
-  process by the host (a `theater spawn --grants FILE` flag)?
+- **Hash the manifest's bytes:** it binds the grant to the reviewed text.
+- **An empty base** for reviewed children, covering every "absent = wide"
+  grant.
+- **The table from the host process** (`--grants`), for root alone.
+
+Left for colin: approve the design and the Theater change it needs.
