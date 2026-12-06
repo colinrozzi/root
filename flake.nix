@@ -7,7 +7,7 @@
     rust-overlay = { url = "github:oxalica/rust-overlay"; inputs.nixpkgs.follows = "nixpkgs"; };
     # the theater the tests run against: a main rev, pinned (with its narHash) in flake.lock. It
     # keeps its own nixpkgs, as its CI builds it.
-    theater.url = "github:colinrozzi/theater/fe5e854eb502ec7434bda104e8d6e4db715b036b";
+    theater.url = "github:colinrozzi/theater/c5a2790fb40b4af6aad32ef456461b99140d725d";
   };
 
   outputs = { self, nixpkgs, crane, rust-overlay, theater, ... }:
