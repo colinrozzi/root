@@ -232,6 +232,10 @@ const MAX_LINE: usize = 1024;
 /// Failed `auth`s allowed from one source address in FAIL_WINDOW_MS.
 const MAX_FAILS: u32 = 5;
 const FAIL_WINDOW_MS: u64 = 60_000;
+/// Source addresses with failures tracked at once. Each needs a handshake and a
+/// failed auth, but distinct addresses are cheap (IPv6), so the list is capped:
+/// while it's full every new connection is limited, until the sweep frees it (lux).
+const MAX_FAIL_SOURCES: usize = 1024;
 /// Ended children kept in `list` (the oldest go first); running ones are never dropped.
 const MAX_ENDED: usize = 32;
 /// Log lines `logs` can show.
@@ -711,20 +715,22 @@ fn source(peer: &str) -> &str {
 }
 
 fn fail(addr: String, now: u64) {
-    let r = root();
-    match r.fails.iter_mut().find(|f| f.0 == addr) {
-        Some(f) if now.saturating_sub(f.1) < FAIL_WINDOW_MS => f.2 += 1,
-        Some(f) => *f = (addr, now, 1),
-        None => r.fails.push((addr, now, 1)),
+    let fails = &mut root().fails;
+    match fails.iter().position(|f| f.0 == addr) {
+        Some(i) if now.saturating_sub(fails[i].1) < FAIL_WINDOW_MS => fails[i].2 += 1,
+        Some(i) => fails[i] = (addr, now, 1),
+        None if fails.len() < MAX_FAIL_SOURCES => fails.push((addr, now, 1)),
+        None => {}
     }
 }
 
 fn limited(addr: &str, now: u64) -> bool {
-    root().fails.iter().any(|f| f.0 == addr && now.saturating_sub(f.1) < FAIL_WINDOW_MS && f.2 >= MAX_FAILS)
+    let fails = &root().fails;
+    fails.len() >= MAX_FAIL_SOURCES || fails.iter().any(|f| f.0 == addr && now.saturating_sub(f.1) < FAIL_WINDOW_MS && f.2 >= MAX_FAILS)
 }
 
 /// Each second: close connections past their auth deadline or idle too long,
-/// and forget failure windows that have passed.
+/// and forget failure windows that have passed (so the capped list empties).
 #[export(name = "theater:simple/timer.handle-tick")]
 fn handle_tick(_name: String) -> Value {
     let now = timer_now();

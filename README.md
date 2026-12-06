@@ -95,7 +95,9 @@ or `stop:*`, `admin` (everything). Anything not granted is refused.
 **Limits:** 10 s from the handshake to a good `auth` (`auth_timeout_ms`),
 300 s idle after it (`idle_timeout_ms`), 16 connections at once, lines of
 1 KiB, and 5 failed `auth`s a minute from one address, after which every
-connection from it gets `err limited` until the minute is up.
+connection from it gets `err limited` until the minute is up. At most 1024
+addresses are tracked at once; while that many have failed within the
+minute, every new connection is limited.
 
 **Logs:** every connection and its address, the key it authenticated as (its
 name, never the key), each command and its outcome, each refusal, in fixed
