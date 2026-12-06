@@ -26,8 +26,15 @@
           cp target/wasm32-unknown-unknown/release/*.wasm $out/${name}
         '';
       };
-      # the actor; test-child/ is its own crate (its own [workspace]), so it isn't built here
-      rootWasm = wasm (craneLib.cleanCargoSource ./.) "root.wasm";
+      # the actor; test-child/ is its own crate (its own [workspace]), so it isn't built here. The
+      # cargo sources only, and no .github (cleanCargoSource keeps directories, empty or not), so
+      # the source, and with it the wasm's store path, changes only with the code
+      rootWasm = wasm
+        (pkgs.lib.cleanSourceWith {
+          src = craneLib.cleanCargoSource ./.;
+          filter = path: type: builtins.baseNameOf path != ".github";
+        })
+        "root.wasm";
       # root/test.sh's child: stays up, ends at once, or ends a second later
       testChild = wasm (craneLib.cleanCargoSource ./test-child) "child.wasm";
       # what a host installs: the wasm, its sha256, and the manifest (package = "@ROOT_WASM@", for
