@@ -1,0 +1,34 @@
+name: release
+
+# A tag vX.Y.Z makes a GitHub release with root.wasm, root.wasm.sha256 and manifest.toml, built by
+# nix from the tagged commit (anyone can rebuild the same bytes: nix build github:colinrozzi/root/vX.Y.Z).
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Test, then build
+        run: |
+          nix build .#checks.x86_64-linux.default -L
+          nix build .#root
+          mkdir out && cp result/root.wasm result/root.wasm.sha256 result/manifest.toml out/
+          cat out/root.wasm.sha256
+      - name: The release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "root $TAG" \
+            --notes "root.wasm sha256: $(cut -d' ' -f1 out/root.wasm.sha256). Rebuild: nix build github:$GITHUB_REPOSITORY/$TAG#root" \
+            out/root.wasm out/root.wasm.sha256 out/manifest.toml

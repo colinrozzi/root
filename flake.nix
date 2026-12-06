@@ -1,0 +1,62 @@
+{
+  description = "root: a host's root actor on plain Theater (README.md)";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
+    rust-overlay = { url = "github:oxalica/rust-overlay"; inputs.nixpkgs.follows = "nixpkgs"; };
+    # the theater the tests run against: a main rev, pinned (with its narHash) in flake.lock. It
+    # keeps its own nixpkgs, as its CI builds it.
+    theater.url = "github:colinrozzi/theater/fe5e854eb502ec7434bda104e8d6e4db715b036b";
+  };
+
+  outputs = { self, nixpkgs, crane, rust-overlay, theater, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
+      craneLib = (crane.mkLib pkgs).overrideToolchain
+        (p: p.rust-bin.stable.latest.default.override { targets = [ "wasm32-unknown-unknown" ]; });
+      wasm = src: name: craneLib.buildPackage {
+        inherit src;
+        strictDeps = true;
+        doCheck = false;
+        CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
+        installPhaseCommand = ''
+          mkdir -p $out
+          cp target/wasm32-unknown-unknown/release/*.wasm $out/${name}
+        '';
+      };
+      # the actor; test-child/ is its own crate (its own [workspace]), so it isn't built here
+      rootWasm = wasm (craneLib.cleanCargoSource ./.) "root.wasm";
+      # root/test.sh's child: stays up, ends at once, or ends a second later
+      testChild = wasm (craneLib.cleanCargoSource ./test-child) "child.wasm";
+      # what a host installs: the wasm, its sha256, and the manifest (package = "@ROOT_WASM@", for
+      # the host to fill in with where it puts the wasm)
+      root = pkgs.runCommand "root" { } ''
+        mkdir -p $out
+        cp ${rootWasm}/root.wasm $out/root.wasm
+        (cd $out && sha256sum root.wasm > root.wasm.sha256)
+        cp ${./manifest.toml} $out/manifest.toml
+      '';
+    in
+    {
+      packages.${system} = {
+        inherit root;
+        default = root;
+        # the bare build, for a host that installs the wasm itself: its store path changes only
+        # when the wasm's sources or toolchain do, so a host restarts root only then
+        root-wasm = rootWasm;
+        theater = theater.packages.${system}.theater;
+      };
+
+      # the actor under plain `theater spawn` (the pinned theater), driven over its control port:
+      # status, start, list, stop, deaths, refusals; no VM, so it's quick
+      checks.${system}.default = pkgs.runCommand "root-test"
+        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep ]; } ''
+        export HOME=$TMPDIR
+        bash ${./test.sh} ${theater.packages.${system}.theater}/bin/theater ${root}/root.wasm \
+          ${testChild}/child.wasm 7900 ${./manifest.toml}
+        touch $out
+      '';
+    };
+}
