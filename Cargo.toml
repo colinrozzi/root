@@ -1,6 +1,6 @@
 [package]
 name = "host-root"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "The host's root actor: starts and stops its services, reports the machine (host/README.md)"
 
@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 packr-guest = "0.24"
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 
 [profile.release]
 opt-level = "s"

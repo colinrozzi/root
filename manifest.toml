@@ -1,27 +1,42 @@
-# The host's root actor (src/lib.rs). The host installs this with the package
-# path filled in (@ROOT_WASM@) and runs `theater spawn` on it (ticket 0295).
+# A host's root actor (src/lib.rs; README.md). The host installs this with the
+# package path and its own name filled in (@ROOT_WASM@, @HOST_NAME@) and runs
+# `theater spawn` on it.
 name = "root"
-version = "0.1.0"
+version = "0.2.0"
 package = "@ROOT_WASM@"
-# One key=value per line: the control port, and the root-owned directory
-# children's manifests come from (`start NAME` runs <manifests>/<NAME>.toml).
+# One key=value per line. listen: its one listener (TLS); host: its name, as
+# clients sign it; manifests: where `start NAME` finds <NAME>.toml; allowlist:
+# the keys that may connect and their rights; cert: the certificate the tcp
+# handler serves (its sha256 is signed). All root-owned except cert, which the
+# host makes with its key on first boot.
 initial_state = """
-listen=127.0.0.1:7900
+listen=[::]:7900
+host=@HOST_NAME@
 manifests=/etc/host/manifests
+allowlist=/etc/host/root/allowlist
+cert=/var/lib/host/tls/cert.pem
 """
 
 [[handler]]
 type = "self"
 
-# The control port, loopback only. The host fences it to the admin's uid.
+# Its one listener, TLS only: the handler does the handshake (10 s deadline, in
+# the connection's own task) before root hears of the connection.
 [[handler]]
 type = "tcp"
-allowed_listen = ["127.0.0.1:7900"]
+allowed_listen = ["[::]:7900"]
+allowed_connect = []
 
-# Read-only, and only /proc (uptime, loadavg, meminfo) and the children's
-# manifests, which it checks before it starts one. On NixOS a file in /etc is a
-# symlink into the store, so the store is readable too (it is world-readable
-# and immutable anyway).
+[handler.server_tls]
+enabled = true
+cert = "/var/lib/host/tls/cert.pem"
+key = "/var/lib/host/tls/key.pem"
+auto_handshake = true
+
+# Read-only, and only /proc (uptime, loadavg, meminfo), the children's
+# manifests (checked before it starts one), the allowlist and the certificate,
+# never the key. On NixOS a file in /etc is a symlink into the store, so the
+# store is readable too (it is world-readable and immutable anyway).
 [[handler]]
 type = "filesystem"
 path = "/"
@@ -32,13 +47,20 @@ type = "restrict"
 read = true
 write = false
 execute = false
-allowed_paths = ["/proc", "/etc/host/manifests", "/nix/store"]
+allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store"]
 write_paths = []
 
 # Disk usage: /proc has no statvfs, so `df` is its one program.
 [[handler]]
 type = "process"
 allowed_programs = ["df"]
+
+# The challenge's nonce, and the clock its deadlines run on.
+[[handler]]
+type = "random"
+
+[[handler]]
+type = "timer"
 
 # Start children and stop only those (0284's children grant), never another
 # actor and never the runtime.

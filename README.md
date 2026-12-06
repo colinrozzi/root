@@ -14,62 +14,158 @@ A Rust actor (packr-guest) using only the `theater:simple` interfaces, so
 
 ```sh
 nix build github:colinrozzi/root#root      # root.wasm, root.wasm.sha256, manifest.toml
+nix build github:colinrozzi/root#client    # the client: bin/root
 ```
 
-Copy `manifest.toml`, set `package` to where `root.wasm` is (it ships as
-`@ROOT_WASM@`), and run `theater spawn manifest.toml`. Its `initial_state`
-names the control port and the manifest directory:
+Copy `manifest.toml` and fill in `@ROOT_WASM@` (where `root.wasm` is) and
+`@HOST_NAME@` (the host's name, as clients will call it). Its `initial_state`
+names the rest:
 
 ```
-listen=127.0.0.1:7900
-manifests=/etc/host/manifests
+listen=[::]:7900                          its one listener (TLS; IPv6 and IPv4)
+host=@HOST_NAME@
+manifests=/etc/host/manifests             start NAME runs <manifests>/NAME.toml
+allowlist=/etc/host/root/allowlist        the keys that may connect
+cert=/var/lib/host/tls/cert.pem           the certificate it serves
 ```
 
-Keep `allowed_listen` and `allowed_paths` in the manifest in step with them.
-Releases (below) carry the same three files.
+The host provides, before `theater spawn manifest.toml`:
 
-## The control port
+- **a certificate and its key**, self-signed, at the paths in the tcp
+  handler's `server_tls` (`cert` must match `cert=` above). The key is
+  readable only by the user theater runs as; root's own filesystem grant
+  covers the certificate, never the key. For example:
+  `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes
+  -days 3650 -subj /CN=server2 -keyout key.pem -out cert.pem`. Clients pin its
+  sha256: `root fingerprint cert.pem`.
+- **the allowlist**, root-owned and changed only by a reviewed deploy (below).
+- **the port** open in the firewall, and the manifest directory, root-owned
+  and read-only to the theater user.
 
-One command per line on 127.0.0.1:7900:
+Root reads the allowlist and the certificate once, at start; a change takes a
+restart. A missing or malformed allowlist, or no certificate, and root
+doesn't start: no allowlist, no way in. Keep `allowed_listen` and
+`allowed_paths` in step with `initial_state`.
+
+## The way in (v1, 0298)
+
+One listener, TLS only (Theater's tcp handler does the handshake, with a 10 s
+deadline in the connection's own task, before root hears of it). Every
+connection authenticates first:
+
+```
+root     root 1 challenge <nonce: 32 random bytes, 64 hex>
+client   auth <name> <signature: 128 hex>
+root     ok <name> <rights>          or  err denied, and it closes
+```
+
+The signature is the key's ed25519 signature over
+
+```
+root-auth-v1\n<host>\n<certificate sha256, 64 hex>\n<nonce>
+```
+
+so it holds only for this host, this certificate and this one connection.
+Before a good `auth` any other line gets `err protocol` and the connection
+closes; an unknown name and a bad signature both get `err denied`. After it,
+one command per line, each checked against the key's rights:
 
 ```
 status        ok uptime_s=.. load=1m,5m,15m mem_total_kb=.. mem_available_kb=.. disk_total_kb=.. disk_used_kb=.. disk_avail_kb=..
 list          ok <n>, then n lines: <id> <name> <manifest> <state>   (running, stopped or died)
+logs          ok <n>, then root's last n log lines (up to 200)
 start NAME    ok <id>   runs <manifests>/NAME.toml; NAME is [a-z0-9-]{1,32}
 stop NAME     ok        stops the running child NAME
 ```
 
-Anything that fails answers `err <why>` on one line. For example, from a
-desktop through ssh: `ssh -L 7900:127.0.0.1:7900 server2`, then
-`printf 'status\n' | nc -q 1 127.0.0.1 7900`.
+A command the key isn't granted gets `err not allowed`; anything that fails
+answers `err <why>` on one line.
 
-- **Who may ask:** no signing yet (an authenticated way in is ticket 0298).
-  The port is loopback only, and the host fences it to the admin's uid (on
-  server2, an nftables rule in host). Every start and stop is logged with the
-  connection it came from.
-- **What it may run:** a start names a child by NAME only, resolved in the
-  manifest directory, which is root-owned and read-only to the Theater user,
-  so a request never names a path.
-- **What it keeps:** the children, in memory. After a restart the list is
-  empty, and children it started earlier are out of its reach (Theater's
-  `children` grant, 0284). Under `theater spawn`, root ending ends the process,
-  so a host restarting the process restarts everything.
+**The allowlist**, one key per line, `#` comments:
+
+```
+# name     public key (ed25519, 64 hex, from `root keygen`)   rights
+colin      <64 hex>                                            admin
+deploy     <64 hex>                                            read
+```
+
+Rights: `read` (status, list, logs), `start:NAME` or `start:*`, `stop:NAME`
+or `stop:*`, `admin` (everything). Anything not granted is refused.
+
+**Limits:** 10 s from the handshake to a good `auth` (`auth_timeout_ms`),
+300 s idle after it (`idle_timeout_ms`), 16 connections at once, lines of
+1 KiB, and 5 failed `auth`s a minute from one address, after which every
+connection from it gets `err limited` until the minute is up. At most 1024
+addresses are tracked at once; while that many have failed within the
+minute, every new connection is limited.
+
+**Logs:** every connection and its address, the key it authenticated as (its
+name, never the key), each command and its outcome, each refusal, in fixed
+words: `root: connection 7 from 1.2.3.4:5678 authenticated as colin`,
+`root: colin: start hello -> ok <id>`, `root: connection 9 ... closed: denied (name x)`.
+
+## The client
+
+```sh
+root keygen ~/.config/root/colin.key          # prints the public key for the allowlist
+root --host server2 --pin <sha256> --key ~/.config/root/colin.key --as colin status
+```
+
+`--connect ADDR:PORT` overrides where it connects (default `<host>:7900`);
+`ROOT_HOST`, `ROOT_PIN`, `ROOT_KEY`, `ROOT_AS` and `ROOT_CONNECT` set the same
+from the environment. It trusts exactly the certificate whose sha256 is the
+pin: no CA, no "accept any certificate", no plain fallback. It exits 0 on an
+`ok` answer, 1 on an `err`, 2 if it couldn't ask.
+
+## Threats, and what stops them
+
+- **Someone on the network:** TLS, and a certificate the client pins, so a
+  man in the middle without the server's key fails the handshake. A stolen
+  server key would let one impersonate the server to a client, but not use a
+  client's signature anywhere else; rotate the certificate (and the pins) if
+  it leaks.
+- **A relayed or replayed signature:** each is over a fresh nonce, the host's
+  name and the certificate's hash, so it can't be used on another server or
+  another connection. Theater exposes no TLS exporter to bind it to the TLS
+  session itself; the pin covers that gap.
+- **Guessing or flooding:** 5 failed auths a minute per address, 16
+  connections, short deadlines, small lines; the handshake runs in each
+  connection's own task, so a silent client stalls only itself.
+- **A key with too much:** rights are per key and explicit; give automation
+  its own narrow key (status only for a deploy check).
+- **Where the keys live decides who holds this way in.** A key on the desktop
+  under colin's account is usable by every agent there (as colin's ssh key is
+  today). colin's admin key belongs off the desktop (a laptop or a hardware
+  key); agents that need access get their own narrow keys, named for them, so
+  the log says who acted.
+- **TLS library:** the client uses rustls with the ring provider, which has no
+  post-quantum key exchange; aws-lc-rs would add it at the cost of a C
+  toolchain in every build. The server side is Theater's rustls.
+
+ssh stays as the break-glass while this proves itself.
 
 ## Its grants (manifest.toml)
 
 - the runtime `children` capability: spawn, and stop or inspect only what it
   spawned; never another actor, never the runtime;
-- the filesystem read-only, and only /proc, the manifest directory and
-  /nix/store (on NixOS an /etc file is a symlink into the store);
+- the filesystem read-only, and only /proc, the manifest directory, the
+  allowlist, the certificate (not its key) and /nix/store (on NixOS an /etc
+  file is a symlink into the store);
 - `df` as its one program (/proc has no statvfs);
-- a listen on the control port only, and no outgoing tcp;
+- its one listen ([::]:7900, so IPv6 and IPv4), TLS, and no outgoing tcp;
+- randomness (the nonces) and a timer (the deadlines);
 - lifecycle monitors for its children.
+
+**What it keeps:** the children, in memory. After a restart the list is
+empty, and children it started earlier are out of its reach (Theater's
+`children` grant, 0284). Under `theater spawn`, root ending ends the process,
+so a host restarting the process restarts everything.
 
 ## A child's manifest states every grant
 
 Theater narrows a child from its spawner's set, and a block the child leaves
-out keeps root's: it could run `df`, read root's paths, and listen on the
-control port. So each manifest says what it gets of each, empty where it
+out keeps root's: it could run `df`, read root's paths, and listen where
+root does. So each manifest says what it gets of each, empty where it
 needs none:
 
 ```toml
@@ -104,16 +200,21 @@ list, rather than holding everything up front.
 ## Tests
 
 `nix build .#checks.x86_64-linux.default` runs `test.sh` against the pinned
-Theater (flake.lock), with `test-child/` as the child:
+Theater (flake.lock), with a throwaway certificate and allowlist, the client
+(`client/`), and `test-child/` as the child:
 
-- `status` answers in full;
-- a child starts, lists as running, refuses a second start, stops, and lists
-  as stopped;
-- a child that ends at once and one that ends a second later (its monitor
-  reports it) both list as died;
-- bad names, missing manifests, and manifests without a tcp or runtime block
-  are refused;
-- starts and stops are logged with their connection.
+- **the way in:** a good key gets in with its rights; an unknown key, a wrong
+  signature and a wrong pin are refused; plain TCP gets no answer; a line
+  before `auth` gets `err protocol` and a silent client `err timeout`, both
+  closed; after 5 failed auths from one address even a good key gets
+  `err limited`;
+- **rights:** `read` can status, list and logs but not start;
+  `start:hello stop:hello` can do just that; `admin` everything;
+- **the children:** start, list, a second start refused, stop; a child that
+  ends at once and one that ends a second later (its monitor reports it) both
+  list as died; bad names, missing manifests, and manifests without a tcp or
+  runtime block are refused;
+- **the log:** each connection's key, each command and its outcome, refusals.
 
 CI runs it on every PR and on main.
 
