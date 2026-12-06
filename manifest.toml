@@ -1,0 +1,49 @@
+# The host's root actor (src/lib.rs). The host installs this with the package
+# path filled in (@ROOT_WASM@) and runs `theater spawn` on it (ticket 0295).
+name = "root"
+version = "0.1.0"
+package = "@ROOT_WASM@"
+# One key=value per line: the control port, and the root-owned directory
+# children's manifests come from (`start NAME` runs <manifests>/<NAME>.toml).
+initial_state = """
+listen=127.0.0.1:7900
+manifests=/etc/host/manifests
+"""
+
+[[handler]]
+type = "self"
+
+# The control port, loopback only. The host fences it to the admin's uid.
+[[handler]]
+type = "tcp"
+allowed_listen = ["127.0.0.1:7900"]
+
+# Reads /proc (uptime, loadavg, meminfo); paths are relative to this root.
+[[handler]]
+type = "filesystem"
+path = "/proc"
+
+[permission_policy.file_system]
+type = "restrict"
+[permission_policy.file_system.config]
+read = true
+write = false
+execute = false
+
+# Disk usage: /proc has no statvfs, so `df` is its one program.
+[[handler]]
+type = "process"
+allowed_programs = ["df"]
+
+# Start children and stop only those (0284's children grant), never another
+# actor and never the runtime.
+[[handler]]
+type = "runtime"
+
+[permission_policy.runtime]
+type = "restrict"
+config = { inspect = false, mutate = false, children = true }
+
+# Told when a child ends.
+[[handler]]
+type = "lifecycle"

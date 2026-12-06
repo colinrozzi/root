@@ -1,0 +1,17 @@
+[package]
+name = "host-root-test-child"
+version = "0.1.0"
+edition = "2021"
+description = "A child for root/test.sh: stays up, or ends right after init"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+packr-guest = "0.24"
+
+[profile.release]
+opt-level = "s"
+lto = true

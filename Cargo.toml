@@ -1,0 +1,17 @@
+[package]
+name = "host-root"
+version = "0.1.0"
+edition = "2021"
+description = "The host's root actor: starts and stops its services, reports the machine (host/README.md)"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+packr-guest = "0.24"
+
+[profile.release]
+opt-level = "s"
+lto = true

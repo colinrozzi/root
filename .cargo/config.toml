@@ -1,0 +1,7 @@
+[target.wasm32-unknown-unknown]
+# A plain self-contained module (as theater's test-actors build): it exports its
+# own memory and imports only the host's theater:simple/* interfaces.
+rustflags = [
+    "-C", "link-arg=--export-memory",
+    "-C", "link-arg=--no-entry",
+]
