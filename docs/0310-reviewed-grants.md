@@ -15,7 +15,7 @@ narrows from `HandlerPermission::root()`, a spawned one from
 `create_handler_registry_for_manifest`). That is the right default, but for
 root it means root's own manifest must hold the union of every service's
 grants: the front's :443 and :80, the gate's ports, the field node's data
-directory, each outgoing host. Every new service widens root, and root ends
+directory and its key, each outgoing host. Every new service widens root, and root ends
 up the widest power on the machine (root README, "Root holds the union").
 
 What we want: root starts each service with exactly the grants in that
@@ -117,7 +117,8 @@ it doesn't grant itself in its manifest, it doesn't get.
   omitted or `inherit` policy gives nothing (Disallow), runtime included.
 - **Handler configs and grants that mean "absent = wide"** (tcp's and udp's
   `allowed_listen` and `allowed_connect`, process's `allowed_programs`, the
-  store, message-server senders): omitted means none, not any (lux).
+  store, message-server senders, and the keys a key handler may use, Theater
+  #277): omitted means none, not any (lux; ilse, for the field node's key).
 
 So the explicit-block rule (each child manifest states every grant) becomes a
 property Theater enforces for reviewed children, not only a review check;
@@ -150,7 +151,7 @@ ever appears in root's manifest.
    table (uid 0, not writable by others, no symlink) and the package (in the
    store); `spawn_actor` builds a reviewed child from an empty base with the
    host's handlers and keeps its lineage; for a reviewed child, omitted
-   tcp/udp/process lists, store and message-server senders mean none. Tests:
+   tcp/udp/process lists, store, message-server senders and keys mean none. Tests:
    a listed manifest gets exactly its grants, including one its spawner lacks,
    and loses it when one byte of the manifest changes; an unlisted one is
    narrowed as today; an omitted grant is none; a child of a reviewed child is
