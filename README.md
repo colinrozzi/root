@@ -22,7 +22,7 @@ Copy `manifest.toml` and fill in `@ROOT_WASM@` (where `root.wasm` is) and
 names the rest:
 
 ```
-listen=0.0.0.0:7900                       its one listener (TLS)
+listen=[::]:7900                          its one listener (TLS; IPv6 and IPv4)
 host=@HOST_NAME@
 manifests=/etc/host/manifests             start NAME runs <manifests>/NAME.toml
 allowlist=/etc/host/root/allowlist        the keys that may connect
@@ -152,7 +152,7 @@ ssh stays as the break-glass while this proves itself.
   allowlist, the certificate (not its key) and /nix/store (on NixOS an /etc
   file is a symlink into the store);
 - `df` as its one program (/proc has no statvfs);
-- its one listen, TLS, and no outgoing tcp;
+- its one listen ([::]:7900, so IPv6 and IPv4), TLS, and no outgoing tcp;
 - randomness (the nonces) and a timer (the deadlines);
 - lifecycle monitors for its children.
 

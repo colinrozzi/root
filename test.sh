@@ -39,7 +39,7 @@ EOF
 # a short auth deadline so the timeout check is quick.
 sed -e "s|@ROOT_WASM@|$root_wasm|" -e "s|@HOST_NAME@|testhost|" \
   -e "s|/etc/host/manifests|$dir/manifests|" -e "s|/etc/host/root/allowlist|$dir/allowlist|" \
-  -e "s|/var/lib/host/tls|$dir/tls|g" -e "s|0.0.0.0:7900|127.0.0.1:$port|g" \
+  -e "s|/var/lib/host/tls|$dir/tls|g" -e "s|\[::\]:7900|127.0.0.1:$port|g" \
   -e "/^manifests=/a auth_timeout_ms=2000" "$manifest" > "$dir/root.toml"
 # Each child says every grant it gets, as the README asks (a block left out keeps root's).
 child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runtime block

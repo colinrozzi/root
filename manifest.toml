@@ -10,7 +10,7 @@ package = "@ROOT_WASM@"
 # handler serves (its sha256 is signed). All root-owned except cert, which the
 # host makes with its key on first boot.
 initial_state = """
-listen=0.0.0.0:7900
+listen=[::]:7900
 host=@HOST_NAME@
 manifests=/etc/host/manifests
 allowlist=/etc/host/root/allowlist
@@ -24,7 +24,7 @@ type = "self"
 # the connection's own task) before root hears of the connection.
 [[handler]]
 type = "tcp"
-allowed_listen = ["0.0.0.0:7900"]
+allowed_listen = ["[::]:7900"]
 allowed_connect = []
 
 [handler.server_tls]
