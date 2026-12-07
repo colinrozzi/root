@@ -27,7 +27,16 @@ host=@HOST_NAME@
 manifests=/etc/host/manifests             start NAME runs <manifests>/NAME.toml
 allowlist=/etc/host/root/allowlist        the keys that may connect
 cert=/var/lib/host/tls/cert.pem           the certificate it serves
+autostart=field-node,field-peer           children it starts at its own start
 ```
+
+**Autostart:** root keeps its children in memory, so after a restart or a
+deploy they'd stay stopped. The names in `autostart` it starts itself once,
+at its own start, each resolved in the manifest directory exactly as
+`start NAME` is, so autostart grants nothing `start` couldn't. Each is logged
+(`root: autostart NAME -> ok <id>`); one that fails is reported
+(`root: autostart NAME failed: ...`) and left, not retried, and root comes up
+regardless; `start NAME` can try again.
 
 The host provides, before `theater spawn manifest.toml`:
 
@@ -147,15 +156,43 @@ ssh stays as the break-glass while this proves itself.
 
 ## Its grants (manifest.toml)
 
+What root itself needs:
+
 - the runtime `children` capability: spawn, and stop or inspect only what it
   spawned; never another actor, never the runtime;
-- the filesystem read-only, and only /proc, the manifest directory, the
-  allowlist, the certificate (not its key) and /nix/store (on NixOS an /etc
-  file is a symlink into the store);
+- the filesystem read-only on /proc, the manifest directory, the allowlist,
+  the certificate (not its key) and /nix/store (on NixOS an /etc file is a
+  symlink into the store);
 - `df` as its one program (/proc has no statvfs);
-- its one listen ([::]:7900, so IPv6 and IPv4), TLS, and no outgoing tcp;
+- its one listen ([::]:7900, so IPv6 and IPv4), TLS;
 - randomness (the nonces) and a timer (the deadlines);
 - lifecycle monitors for its children.
+
+### Held for 0307, removed by 0310
+
+A child can't exceed its spawner, so until 0310 lets root hand each child
+exactly its reviewed grants (docs/0310-reviewed-grants.md), root holds the
+server2 field node's and peer's grants itself (lux, under his option (b)).
+**Root can use these**, not only hand them on: under the key handler a block
+both uses and delegates. They're marked "0307" in manifest.toml, and 0310's
+PRs delete exactly this list:
+
+- **tcp:** listen on 127.0.0.1:7800 (the node's door, loopback only); connect
+  to 127.0.0.1:7800 and to new.colinrozzi.com:7443 (server3's gate), with
+  `client_tls` verifying its Let's Encrypt certificate by its CA, never
+  `skip_verify`;
+- **filesystem:** read-write /var/lib/host/field-node (the node's store) and
+  /var/lib/host/field-peer (the peer's cursors), the only writable paths;
+  neither holds /var/lib/host/keys;
+- **keys:** `server2-node` (field.seen only) and `server2-peer` (the gate's
+  challenge only), neither server3's nor the desktop's;
+- **message-server:** `senders = ["children"]`, only for the node's door and
+  forwarders to narrow; root exports no message handler, so nothing sent to it
+  changes it (`checks.default` asserts it);
+- **process:** `df`, already root's own (the node's store runs it too).
+
+No public listener runs under root until 0310: the node listens on loopback
+only.
 
 **What it keeps:** the children, in memory. After a restart the list is
 empty, and children it started earlier are out of its reach (Theater's
@@ -215,8 +252,11 @@ Theater (flake.lock), with a throwaway certificate and allowlist, the client
   ends at once and one that ends a second later (its monitor reports it) both
   list as died; bad names, missing manifests, and manifests without a tcp or
   runtime block are refused;
+- **autostart:** a listed child starts with root, and a missing one is
+  reported while root comes up anyway;
 - **the log:** each connection's key, each command and its outcome, refusals.
 
+Before it, the check asserts root's wasm exports no message-server handler.
 CI runs it on every PR and on main.
 
 ## Releases

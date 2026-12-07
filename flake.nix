@@ -7,7 +7,7 @@
     rust-overlay = { url = "github:oxalica/rust-overlay"; inputs.nixpkgs.follows = "nixpkgs"; };
     # the theater the tests run against: a main rev, pinned (with its narHash) in flake.lock. It
     # keeps its own nixpkgs, as its CI builds it.
-    theater.url = "github:colinrozzi/theater/c5a2790fb40b4af6aad32ef456461b99140d725d";
+    theater.url = "github:colinrozzi/theater/8ec7f5365f3f7de2f4d2a4f25a3ce8cb16de8d28";
   };
 
   outputs = { self, nixpkgs, crane, rust-overlay, theater, ... }:
@@ -67,8 +67,14 @@
       # the actor under plain `theater spawn` (the pinned theater), driven by the client over TLS:
       # the way in (keys, pins, refusals, deadlines, the limit), rights, the children; no VM, quick
       checks.${system}.default = pkgs.runCommand "root-test"
-        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep openssl ]; } ''
+        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep openssl wasm-tools ]; } ''
         export HOME=$TMPDIR
+        # root holds a message-server block only for its children to narrow (0307, lux): it exports
+        # no message handler, so nothing sent to it can change it
+        if wasm-tools print ${root}/root.wasm | grep -q '(export "theater:simple/message-server'; then
+          echo "FAIL: root exports a message-server handler"; exit 1
+        fi
+        echo "ok: root exports no message handler"
         bash ${./test.sh} ${theater.packages.${system}.theater}/bin/theater ${root}/root.wasm \
           ${testChild}/child.wasm ${client}/bin/root 7900 ${./manifest.toml}
         touch $out
