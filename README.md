@@ -168,14 +168,14 @@ What root itself needs:
 - randomness (the nonces) and a timer (the deadlines);
 - lifecycle monitors for its children.
 
-### Held for 0307, removed by 0310
+### Held for 0307 and 0308, removed by 0310
 
 A child can't exceed its spawner, so until 0310 lets root hand each child
 exactly its reviewed grants (docs/0310-reviewed-grants.md), root holds the
-server2 field node's and peer's grants itself (lux, under his option (b)).
-**Root can use these**, not only hand them on: under the key handler a block
-both uses and delegates. They're marked "0307" in manifest.toml, and 0310's
-PRs delete exactly this list:
+server2 field node's, peer's and gate's grants itself (lux, under his option
+(b)). **Root can use these**, not only hand them on: under the key handler a
+block both uses and delegates. They're marked "0307" (node and peer) and
+"0308" (gate) in manifest.toml, and 0310's PRs delete exactly this list:
 
 - **tcp:** listen on 127.0.0.1:7800 (the node's door, loopback only); connect
   to 127.0.0.1:7800 and to new.colinrozzi.com:7443 (server3's gate), with
@@ -190,9 +190,17 @@ PRs delete exactly this list:
   forwarders to narrow; root exports no message handler, so nothing sent to it
   changes it (`checks.default` asserts it);
 - **process:** `df`, already root's own (the node's store runs it too).
+- **0308, the gate:** listen on 0.0.0.0:7443, its public port, which the
+  host's firewall keeps closed until colin approves (it connects only to the
+  node, 127.0.0.1:7800, already above); the key `server2-gate` (its nonces
+  only); read /var/lib/host/field-gate (gate-keys, which the host installs and
+  the gate can't write) and write only /var/lib/host/field-gate/gate; and
+  `field-gate` in autostart. It serves root's certificate and key, as theater
+  requires of a child's `server_tls`, with `auto_handshake` off (it upgrades
+  each connection itself).
 
-No public listener runs under root until 0310: the node listens on loopback
-only.
+The node listens on loopback only. The one public listener besides root's own
+is the gate's, behind the host's firewall until colin opens it.
 
 **What it keeps:** the children, in memory. After a restart the list is
 empty, and children it started earlier are out of its reach (Theater's

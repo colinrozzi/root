@@ -2,13 +2,14 @@
 # package path and its own name filled in (@ROOT_WASM@, @HOST_NAME@) and runs
 # `theater spawn` on it.
 #
-# HELD FOR 0307, REMOVED BY 0310: the blocks and entries marked "0307" below
-# are the field node's and its peer's grants. A child can't exceed its spawner,
+# HELD FOR 0307 AND 0308, REMOVED BY 0310: the blocks and entries marked "0307"
+# below are the field node's and its peer's grants, those marked "0308" the
+# field gate's. A child can't exceed its spawner,
 # so until 0310 lets root hand each child exactly its reviewed grants, root
 # must hold them itself, and root can use them (lux, 6ed4980c). 0310's PRs
 # delete exactly what is marked. Root's own needs are everything unmarked.
 name = "root"
-version = "0.3.0"
+version = "0.4.0"
 package = "@ROOT_WASM@"
 # One key=value per line. listen: its one listener (TLS); host: its name, as
 # clients sign it; manifests: where `start NAME` finds <NAME>.toml; allowlist:
@@ -22,7 +23,7 @@ host=@HOST_NAME@
 manifests=/etc/host/manifests
 allowlist=/etc/host/root/allowlist
 cert=/var/lib/host/tls/cert.pem
-autostart=field-node,field-peer
+autostart=field-node,field-peer,field-gate
 """
 
 [[handler]]
@@ -33,9 +34,12 @@ type = "self"
 # 0307: the node's door on 127.0.0.1:7800 (loopback only), and the peer's
 # connects to it and to server3's gate (new.colinrozzi.com:7443), which serves
 # a Let's Encrypt certificate, so verified by its CA, never skip_verify.
+# 0308: the gate's public port, 0.0.0.0:7443, which the host's firewall keeps
+# closed until colin approves; the gate connects only to the node (above). It
+# serves root's certificate and key, as theater requires of a child's server_tls.
 [[handler]]
 type = "tcp"
-allowed_listen = ["[::]:7900", "127.0.0.1:7800"]
+allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443"]
 allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443"]
 
 [handler.server_tls]
@@ -54,6 +58,8 @@ skip_verify = false
 # store is readable too (it is world-readable and immutable anyway).
 # 0307: read-write /var/lib/host/field-node (the node's store) and /var/lib/host/field-peer
 # (the peer's cursors), the only writable paths; neither holds /var/lib/host/keys.
+# 0308: /var/lib/host/field-gate, readable (gate-keys, installed by the host), and
+# writable only at /var/lib/host/field-gate/gate (the gate's state).
 [[handler]]
 type = "filesystem"
 path = "/"
@@ -64,8 +70,8 @@ type = "restrict"
 read = true
 write = true
 execute = false
-allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer"]
-write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer"]
+allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate"]
+write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate"]
 
 # Disk usage: /proc has no statvfs, so `df` is its one program (the node's
 # store runs it too).
@@ -81,11 +87,12 @@ type = "random"
 type = "timer"
 
 # 0307: the node's and the peer's keys (the node's for field.seen, the peer's for
-# server3's gate challenge only). Root holds them only to hand them on, but under
-# the key handler a block both uses and delegates, so root can sign with them.
+# server3's gate challenge only). 0308: the gate's, which signs only its nonces.
+# Root holds them only to hand them on, but under the key handler a block both
+# uses and delegates, so root can sign with them.
 [[handler]]
 type = "keys"
-keys = ["server2-node", "server2-peer"]
+keys = ["server2-node", "server2-peer", "server2-gate"]
 
 # 0307: there only to be narrowed: the node's door and forwarders message it
 # (senders children). Root itself exports no message handler, so a message to it
