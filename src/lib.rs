@@ -224,6 +224,11 @@ struct Settings {
     cert: String,
     auth_timeout_ms: u64,
     idle_timeout_ms: u64,
+    /// Children it starts itself at its own start, by name, each resolved in
+    /// the manifest directory exactly as `start NAME` is (so it can start
+    /// nothing `start` couldn't). Root keeps its children in memory, so
+    /// without this a restart or a deploy leaves them stopped.
+    autostart: Vec<String>,
 }
 
 const MAX_CONNS: usize = 16;
@@ -462,6 +467,7 @@ fn start_up(config: Value) -> Result<(), String> {
         cert: String::new(),
         auth_timeout_ms: 10_000,
         idle_timeout_ms: 300_000,
+        autostart: Vec::new(),
     };
     if let Value::String(text) = &config {
         for line in text.lines() {
@@ -473,6 +479,14 @@ fn start_up(config: Value) -> Result<(), String> {
                 "manifests" => s.manifests = v.trim_end_matches('/').to_string(),
                 "allowlist" => s.allowlist = v,
                 "cert" => s.cert = v,
+                "autostart" => {
+                    for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        if !valid_name(name) {
+                            return Err(format!("autostart: {:?} isn't a name ([a-z0-9-]{{1,32}})", name));
+                        }
+                        s.autostart.push(name.to_string());
+                    }
+                }
                 "auth_timeout_ms" => s.auth_timeout_ms = v.parse().map_err(|_| String::from("auth_timeout_ms isn't a number"))?,
                 "idle_timeout_ms" => s.idle_timeout_ms = v.parse().map_err(|_| String::from("idle_timeout_ms isn't a number"))?,
                 _ => {}
@@ -500,6 +514,7 @@ fn start_up(config: Value) -> Result<(), String> {
     let r = root();
     res(tcp_listen(r.settings.listen.clone())).map_err(|e| format!("listen on {}: {}", r.settings.listen, e))?;
     res(timer_set_interval(String::from("sweep"), TICK_MS)).map_err(|e| format!("timer: {}", e))?;
+    autostart();
     let names: Vec<&str> = r.keys.iter().map(|k| k.name.as_str()).collect();
     log(format!(
         "root: listening on {} (TLS) as host {}, cert sha256 {}, keys: {}; manifests from {}",
@@ -510,6 +525,20 @@ fn start_up(config: Value) -> Result<(), String> {
         r.settings.manifests
     ));
     Ok(())
+}
+
+/// Start the autostart list, once, at root's own start: each logged, a failure
+/// reported and left (not retried; `start NAME` can try again).
+fn autostart() {
+    let names = root().settings.autostart.clone();
+    for name in names {
+        let answer = start(&name, "autostart");
+        if answer.starts_with("ok") {
+            log(format!("root: autostart {} -> {}", name, answer));
+        } else {
+            log(format!("root: autostart {} failed: {}", name, answer));
+        }
+    }
 }
 
 /// `NAME PUBKEY-HEX RIGHT...` per line; blank lines and `#` comments skipped.

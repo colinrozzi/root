@@ -21,7 +21,7 @@ trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$dir"' EXIT
 fail() { echo "FAIL: $*"; echo "--- theater log:"; cat "$dir/log"; exit 1; }
 
 # A certificate (the host makes its own on first boot), and keys.
-mkdir "$dir/manifests" "$dir/tls"
+mkdir "$dir/manifests" "$dir/tls" "$dir/field-node" "$dir/field-peer"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=testhost \
   -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.pem" 2>/dev/null
 pin=$("$client" fingerprint "$dir/tls/cert.pem")
@@ -39,7 +39,8 @@ EOF
 # a short auth deadline so the timeout check is quick.
 sed -e "s|@ROOT_WASM@|$root_wasm|" -e "s|@HOST_NAME@|testhost|" \
   -e "s|/etc/host/manifests|$dir/manifests|" -e "s|/etc/host/root/allowlist|$dir/allowlist|" \
-  -e "s|/var/lib/host/tls|$dir/tls|g" -e "s|\[::\]:7900|127.0.0.1:$port|g" \
+  -e "s|/var/lib/host/|$dir/|g" -e "s|\[::\]:7900|127.0.0.1:$port|g" \
+  -e "s|^autostart=.*|autostart=auto,missing|" \
   -e "/^manifests=/a auth_timeout_ms=2000" "$manifest" > "$dir/root.toml"
 # Each child says every grant it gets, as the README asks (a block left out keeps root's).
 child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runtime block
@@ -52,6 +53,7 @@ child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runt
     [ "${3:-}" = runtime ] || printf '[permission_policy.runtime]\ntype = "disallow"\n'
   } > "$dir/manifests/$1.toml"
 }
+child auto stay
 child hello stay
 child early exit
 child late later
@@ -67,6 +69,9 @@ for _ in $(seq 1 60); do
 done
 grep -q "root: listening on 127.0.0.1:$port (TLS) as host testhost, cert sha256 $pin, keys: admin reader operator" "$dir/log" \
   || fail "the root never listened, or doesn't say its pin and keys"
+# autostart: each started at root's start, a missing one reported, root up regardless
+grep -q "root: autostart auto -> ok " "$dir/log" || fail "autostart didn't start auto"
+grep -q "root: autostart missing failed: err no manifest for missing" "$dir/log" || fail "a failed autostart isn't reported"
 
 # askas KEY [CLIENT-FLAGS...] -- CMD...: one command as KEY; prints the answer, never fails
 askas() {
@@ -87,7 +92,7 @@ expect() { expect_as admin "$1" "$2"; }
 # --- rights
 expect status '^ok uptime_s=[0-9.]+ load=[0-9.]+,[0-9.]+,[0-9.]+ mem_total_kb=[0-9]+ mem_available_kb=[0-9]+ disk_total_kb=[0-9]+ disk_used_kb=[0-9]+ disk_avail_kb=[0-9]+$'
 expect_as reader status '^ok uptime_s='
-expect_as reader list '^ok 0$'
+expect_as reader list $'^ok 1\n[0-9a-f-]+ auto [^ ]+/auto\\.toml running$'
 expect_as reader logs $'^ok [0-9]+\n.*root: listening'
 expect_as reader 'start hello' '^err not allowed$'
 expect_as operator status '^err not allowed$'
@@ -96,28 +101,28 @@ expect_as operator 'start hello' '^ok [0-9a-f-]+$'
 expect_as operator 'stop hello' '^ok$'
 
 # --- children, as admin (v0's checks)
-expect list $'^ok 1\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped$'
+expect list $'^ok 2\n.* auto .* running\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped$'
 expect 'start hello' '^ok [0-9a-f-]+$'
-expect list $'^ok 1\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running$'
+expect list $'^ok 2\n.* auto .* running\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running$'
 expect 'start hello' '^err hello is already running'
 expect 'stop hello' '^ok$'
 expect 'stop hello' '^err no running child named hello$'
 expect 'start early' '^ok [0-9a-f-]+$'
 for _ in $(seq 1 20); do ask list | grep -q ' early .* died$' && break; sleep 0.5; done
-expect list $'^ok 2\n.* hello .* stopped\n[0-9a-f-]+ early [^ ]+ died$'
+expect list $'^ok 3\n.* auto .*\n.* hello .* stopped\n[0-9a-f-]+ early [^ ]+ died$'
 grep -q "root: child early .* died" "$dir/log" || fail "a death isn't logged"
 # one that ends a second after it started: the monitor reports it
 expect 'start late' '^ok [0-9a-f-]+$'
-expect list $'^ok 3\n.*\n.*\n[0-9a-f-]+ late [^ ]+ running$'
+expect list $'^ok 4\n.*\n.*\n.*\n[0-9a-f-]+ late [^ ]+ running$'
 for _ in $(seq 1 20); do ask list | grep -q ' late .* died$' && break; sleep 0.5; done
-expect list $'^ok 3\n.*\n.*\n[0-9a-f-]+ late [^ ]+ died$'
+expect list $'^ok 4\n.*\n.*\n.*\n[0-9a-f-]+ late [^ ]+ died$'
 grep -q "root: child late (.*) died$" "$dir/log" || fail "a monitored death isn't logged"
 expect 'start ../etc' '^err a name is'
 expect 'start Hello' '^err a name is'
 expect 'start nothere' '^err no manifest for nothere'
 expect 'start notcp' '^err the manifest must say where it may listen'
 expect 'start noruntime' '^err the manifest must say its runtime grant'
-expect list $'^ok 3\n'   # the refused ones never started
+expect list $'^ok 4\n'   # the refused ones never started
 expect 'restart' '^err unknown command'
 grep -q "root: start hello .* asked by operator$" "$dir/log" || fail "a start isn't logged with its key"
 grep -q "root: stop hello .* asked by admin$" "$dir/log" || fail "a stop isn't logged with its key"
