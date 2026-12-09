@@ -6,6 +6,9 @@
 # - the way in: a good key gets in with its rights; an unknown key, a wrong
 #   signature, a wrong pin, plain TCP, a line before auth, and a silent client
 #   are all refused or closed; failed auths from one address get limited;
+# - trust by CA (0325): the client verifies by --ca and the server's name, a
+#   wrong name or another CA is refused, the built-in public roots refuse a
+#   private CA, and with a pin and a CA either one passes;
 # - rights: read can status, list and logs but not start; start:hello and
 #   stop:hello can do just that; admin can do everything;
 # - the children (as v0): start, list, stop, deaths, refusals of bad names,
@@ -20,10 +23,20 @@ pid=
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$dir"' EXIT
 fail() { echo "FAIL: $*"; echo "--- theater log:"; cat "$dir/log"; exit 1; }
 
-# A certificate (the host makes its own on first boot), and keys.
+# A certificate for testhost from a throwaway CA, so the client can trust it by
+# pin or by CA (a host's is Let's Encrypt's, or one it makes itself), another CA
+# for the refusals, and keys.
 mkdir "$dir/manifests" "$dir/tls" "$dir/field-node" "$dir/field-peer"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=testhost \
-  -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.pem" 2>/dev/null
+for ca in ca other-ca; do
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=$ca" \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -keyout "$dir/$ca.key" -out "$dir/$ca.pem" 2>/dev/null
+done
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=testhost \
+  -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.csr" 2>/dev/null
+printf 'subjectAltName=DNS:testhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$dir/tls/ext"
+openssl x509 -req -in "$dir/tls/cert.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" -CAcreateserial -days 2 \
+  -extfile "$dir/tls/ext" -out "$dir/tls/cert.pem" 2>/dev/null
 pin=$("$client" fingerprint "$dir/tls/cert.pem")
 [ "$pin" = "$(openssl x509 -in "$dir/tls/cert.pem" -outform DER | sha256sum | cut -d' ' -f1)" ] \
   || { echo "FAIL: root fingerprint disagrees with openssl"; exit 1; }
@@ -133,6 +146,26 @@ grep -q "root: connection .* authenticated as reader$" "$dir/log" || fail "an au
 got=$(askas admin --pin 0000000000000000000000000000000000000000000000000000000000000000 -- status)
 [[ $got =~ "doesn't match the pin" ]] || fail "a wrong pin wasn't refused: $got"
 echo "ok: a wrong pin -> refused by the client"
+# by CA (0325): the name checked, and the signature over the presented certificate
+byca() { "$client" --host testhost --connect "127.0.0.1:$port" --key "$dir/reader.key" --as reader "$@" status 2>&1 || true; }
+got=$(byca --ca "$dir/ca.pem")
+[[ $got =~ ^ok ]] || fail "trust by CA, no pin: $got"
+echo "ok: by CA and name, no pin -> in (signed over the presented certificate)"
+got=$(byca --ca "$dir/ca.pem" --server-name otherhost)
+[[ $got =~ NotValidForName|not\ valid\ for ]] || fail "a wrong server name wasn't refused: $got"
+echo "ok: by CA, a wrong name -> refused by the client"
+got=$(byca --ca "$dir/other-ca.pem")
+[[ $got =~ UnknownIssuer|unknown\ issuer ]] || fail "another CA wasn't refused: $got"
+echo "ok: another CA -> refused by the client"
+got=$(byca)
+[[ $got =~ UnknownIssuer|unknown\ issuer ]] || fail "the public roots accepted a private CA: $got"
+echo "ok: no --ca and no --pin -> the public roots, which refuse a private CA"
+got=$(byca --ca "$dir/other-ca.pem" --pin "$pin")
+[[ $got =~ ^ok ]] || fail "a pin and a CA, the pin passing: $got"
+got=$(byca --ca "$dir/ca.pem" --pin 0000000000000000000000000000000000000000000000000000000000000000)
+[[ $got =~ ^ok ]] || fail "a pin and a CA, the CA passing: $got"
+echo "ok: a pin and a CA -> either one passes (the bridge from a pin to a CA)"
+
 got=$(askas stranger -- status)
 [ "$got" = "err denied" ] || fail "an unknown key got '$got'"
 echo "ok: an unknown key -> err denied"

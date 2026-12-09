@@ -1,8 +1,8 @@
 [package]
 name = "root-client"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "root: the client for a host's root actor (TLS, pinned cert, ed25519 key challenge)"
+description = "root: the client for a host's root actor (TLS by CA or pinned cert, ed25519 key challenge)"
 
 [workspace]
 
@@ -14,3 +14,4 @@ path = "src/main.rs"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ed25519-dalek = "2"
 sha2 = "0.10"
+webpki-roots = "0.26"

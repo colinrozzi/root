@@ -40,19 +40,24 @@ regardless; `start NAME` can try again.
 
 The host provides, before `theater spawn manifest.toml`:
 
-- **a certificate and its key**, self-signed, at the paths in the tcp
-  handler's `server_tls` (`cert` must match `cert=` above). The key is
-  readable only by the user theater runs as; root's own filesystem grant
-  covers the certificate, never the key. For example:
+- **a certificate and its key**, at the paths in the tcp handler's
+  `server_tls` (`cert` must match `cert=` above), the server's own certificate
+  first in the file. The key is readable only by the user theater runs as;
+  root's own filesystem grant covers the certificate, never the key. Either a
+  CA's (Let's Encrypt's, for the host's DNS name), which clients verify by CA
+  and name, or one the host makes itself, which clients pin by its sha256
+  (`root fingerprint cert.pem`). For example:
   `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes
-  -days 3650 -subj /CN=server2 -keyout key.pem -out cert.pem`. Clients pin its
-  sha256: `root fingerprint cert.pem`.
+  -days 3650 -subj /CN=server2 -keyout key.pem -out cert.pem`.
 - **the allowlist**, root-owned and changed only by a reviewed deploy (below).
 - **the port** open in the firewall, and the manifest directory, root-owned
   and read-only to the theater user.
 
 Root reads the allowlist and the certificate once, at start; a change takes a
-restart. A missing or malformed allowlist, or no certificate, and root
+restart. The tcp handler loads `server_tls` at start too, so after a
+certificate is renewed, restart theater: root then signs challenges against
+the certificate it serves. Without the restart both keep the old one, which is
+consistent but expires. A missing or malformed allowlist, or no certificate, and root
 doesn't start: no allowlist, no way in. Keep `allowed_listen` and
 `allowed_paths` in step with `initial_state`.
 
@@ -118,26 +123,38 @@ words: `root: connection 7 from 1.2.3.4:5678 authenticated as colin`,
 
 ```sh
 root keygen ~/.config/root/colin.key          # prints the public key for the allowlist
+root --host server2 --server-name server2.colinrozzi.com --key ~/.config/root/colin.key --as colin status
 root --host server2 --pin <sha256> --key ~/.config/root/colin.key --as colin status
 ```
 
-`--connect ADDR:PORT` overrides where it connects (default `<host>:7900`);
-`ROOT_HOST`, `ROOT_PIN`, `ROOT_KEY`, `ROOT_AS` and `ROOT_CONNECT` set the same
-from the environment. It trusts exactly the certificate whose sha256 is the
-pin: no CA, no "accept any certificate", no plain fallback. It exits 0 on an
-`ok` answer, 1 on an `err`, 2 if it couldn't ask.
+It trusts the server's certificate one of two ways (0325):
+
+- **by CA:** `--ca FILE` (PEM roots) or `--ca public` (the Mozilla roots built
+  in, Let's Encrypt's among them) verifies the chain and that it names
+  `--server-name` (default `--host`), as a browser does;
+- **by pin:** `--pin SHA256`, exactly the certificate with that hash.
+
+With neither it verifies by the public CAs; with both, either passes, the
+bridge while a host moves from a pinned certificate to a CA's. There is no
+"accept any certificate" and no plain fallback. `--connect ADDR:PORT`
+overrides where it connects (default `<host>:7900`); `ROOT_HOST`, `ROOT_CA`,
+`ROOT_SERVER_NAME`, `ROOT_PIN`, `ROOT_KEY`, `ROOT_AS` and `ROOT_CONNECT` set
+the same from the environment. It exits 0 on an `ok` answer, 1 on an `err`,
+2 if it couldn't ask.
 
 ## Threats, and what stops them
 
-- **Someone on the network:** TLS, and a certificate the client pins, so a
-  man in the middle without the server's key fails the handshake. A stolen
-  server key would let one impersonate the server to a client, but not use a
-  client's signature anywhere else; rotate the certificate (and the pins) if
-  it leaks.
+- **Someone on the network:** TLS, and a certificate the client verifies (by
+  its CA and the server's name, or by pin), so a man in the middle without
+  the server's key fails the handshake. A stolen server key would let one
+  impersonate the server to a client, but not use a client's signature
+  anywhere else; revoke or rotate the certificate (and any pins) if it leaks.
 - **A relayed or replayed signature:** each is over a fresh nonce, the host's
-  name and the certificate's hash, so it can't be used on another server or
-  another connection. Theater exposes no TLS exporter to bind it to the TLS
-  session itself; the pin covers that gap.
+  name and the hash of the certificate the client was presented, which root
+  checks against the one it serves. A relay presents its own certificate, so
+  a signature made through it fails at root, even one the relay's CA vouches
+  for. Theater exposes no TLS exporter to bind it to the TLS session itself;
+  the certificate's hash covers that gap.
 - **Guessing or flooding:** 5 failed auths a minute per address, 16
   connections, short deadlines, small lines; the handshake runs in each
   connection's own task, so a silent client stalls only itself.
