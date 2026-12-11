@@ -49,11 +49,12 @@ type = "self"
 # (127.0.0.1:8095 public, 127.0.0.1:8096 private), loopback only, which the
 # front connects to; and the field node's read-only listeners, 127.0.0.1:7801
 # (the public scopes) and 127.0.0.1:7802 (every scope but private/), which
-# the viewers connect to, never the door on 7800.
+# the viewers connect to, never the door on 7800; and 127.0.0.1:8402, the
+# ACME client's HTTP-01 listener, which the redirect proxies challenges to.
 [[handler]]
 type = "tcp"
 allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443", "0.0.0.0:443", "0.0.0.0:80", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802"]
-allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802"]
+allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802", "127.0.0.1:8402"]
 
 [handler.server_tls]
 enabled = true

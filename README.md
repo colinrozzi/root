@@ -229,7 +229,10 @@ them because a child can't exceed its spawner, and **root can use them**:
   127.0.0.1:8095 and 127.0.0.1:8096 (the public and private viewers), which
   the front connects to, and 127.0.0.1:7801 and 127.0.0.1:7802 (the field
   node's read-only listeners: the public scopes, and every scope but
-  private/), which the viewers connect to, never the node's door on 7800;
+  private/), which the viewers connect to, never the node's door on 7800; and connect to
+  127.0.0.1:8402, the ACME client's HTTP-01 listener, where the redirect
+  sends `/.well-known/acme-challenge/` requests (renewals while the front
+  holds :80);
 - **filesystem:** read-write /var/lib/host/login (the password hash and last
   TOTP step), /var/lib/host/viewer-public and /var/lib/host/viewer-private;
   none holds /var/lib/host/keys;
