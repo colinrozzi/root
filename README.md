@@ -27,7 +27,7 @@ host=@HOST_NAME@
 manifests=/etc/host/manifests             start NAME runs <manifests>/NAME.toml
 allowlist=/etc/host/root/allowlist        the keys that may connect
 cert=/var/lib/host/tls/cert.pem           the certificate it serves
-autostart=field-node,field-peer           children it starts at its own start
+autostart=field-node,...                  children it starts at its own start
 ```
 
 **Autostart:** root keeps its children in memory, so after a restart or a
@@ -216,8 +216,34 @@ block both uses and delegates. They're marked "0307" (node and peer) and
   requires of a child's `server_tls`, with `auto_handshake` off (it upgrades
   each connection itself).
 
-The node listens on loopback only. The one public listener besides root's own
-is the gate's, behind the host's firewall until colin opens it.
+### Held for 0348: server2's web node
+
+The front, colin's login and the two field viewers (host's 0348), and the
+field node's read-only listeners. Marked "0348" in manifest.toml; root holds
+them because a child can't exceed its spawner, and **root can use them**:
+
+- **tcp:** listen on 0.0.0.0:443 (the front, TLS with root's certificate and
+  key, as theater requires of a child's `server_tls`) and 0.0.0.0:80 (the
+  front's redirect to https, nothing else), both behind the host's firewall
+  until colin opens them; on loopback 127.0.0.1:8090 (the login),
+  127.0.0.1:8095 and 127.0.0.1:8096 (the public and private viewers), which
+  the front connects to, and 127.0.0.1:7801 and 127.0.0.1:7802 (the field
+  node's read-only listeners: the public scopes, and every scope but
+  private/), which the viewers connect to, never the node's door on 7800; and connect to
+  127.0.0.1:8402, the ACME client's HTTP-01 listener, where the redirect
+  sends `/.well-known/acme-challenge/` requests (renewals while the front
+  holds :80);
+- **filesystem:** read-write /var/lib/host/login (the password hash and last
+  TOTP step), /var/lib/host/viewer-public and /var/lib/host/viewer-private;
+  none holds /var/lib/host/keys;
+- **keys:** `front-session` (signs session cookies) and `front-totp` (the TOTP
+  secret, checked by the key handler);
+- **autostart:** `login`, `front`, `front-redirect`, `viewer-public`,
+  `viewer-private`.
+
+The node, the login and the viewers listen on loopback only. The public
+listeners besides root's own are the gate's and the front's, behind the host's
+firewall until colin opens them.
 
 **What it keeps:** the children, in memory. After a restart the list is
 empty, and children it started earlier are out of its reach (Theater's
