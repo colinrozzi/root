@@ -8,8 +8,14 @@
 # so until 0310 lets root hand each child exactly its reviewed grants, root
 # must hold them itself, and root can use them (lux, 6ed4980c). 0310's PRs
 # delete exactly what is marked. Root's own needs are everything unmarked.
+#
+# HELD FOR 0348: the entries marked "0348" are server2's web node's grants (the
+# front on :443 and :80, colin's login, the two field viewers, and the field
+# node's two read-only listeners). As above, root holds them because a child
+# can't exceed its spawner (colin's rule: an actor grants what it holds), and
+# root can use them.
 name = "root"
-version = "0.4.0"
+version = "0.5.0"
 package = "@ROOT_WASM@"
 # One key=value per line. listen: its one listener (TLS); host: its name, as
 # clients sign it; manifests: where `start NAME` finds <NAME>.toml; allowlist:
@@ -23,7 +29,7 @@ host=@HOST_NAME@
 manifests=/etc/host/manifests
 allowlist=/etc/host/root/allowlist
 cert=/var/lib/host/tls/cert.pem
-autostart=field-node,field-peer,field-gate
+autostart=field-node,field-peer,field-gate,login,front,front-redirect,viewer-public,viewer-private
 """
 
 [[handler]]
@@ -37,10 +43,17 @@ type = "self"
 # 0308: the gate's public port, 0.0.0.0:7443, which the host's firewall keeps
 # closed until colin approves; the gate connects only to the node (above). It
 # serves root's certificate and key, as theater requires of a child's server_tls.
+# 0348: the front's public ports, 0.0.0.0:443 (TLS, root's certificate and key)
+# and 0.0.0.0:80 (only redirects to https), which the host's firewall opens
+# with colin's approval; the login (127.0.0.1:8090) and the viewers
+# (127.0.0.1:8095 public, 127.0.0.1:8096 private), loopback only, which the
+# front connects to; and the field node's read-only listeners, 127.0.0.1:7801
+# (the public scopes) and 127.0.0.1:7802 (every scope but private/), which
+# the viewers connect to, never the door on 7800.
 [[handler]]
 type = "tcp"
-allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443"]
-allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443"]
+allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443", "0.0.0.0:443", "0.0.0.0:80", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802"]
+allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802"]
 
 [handler.server_tls]
 enabled = true
@@ -60,6 +73,9 @@ skip_verify = false
 # (the peer's cursors), the only writable paths; neither holds /var/lib/host/keys.
 # 0308: /var/lib/host/field-gate, readable (gate-keys, installed by the host), and
 # writable only at /var/lib/host/field-gate/gate (the gate's state).
+# 0348: read-write /var/lib/host/login (the login's password hash and last TOTP
+# step), /var/lib/host/viewer-public and /var/lib/host/viewer-private (each
+# viewer's state); none holds /var/lib/host/keys.
 [[handler]]
 type = "filesystem"
 path = "/"
@@ -70,8 +86,8 @@ type = "restrict"
 read = true
 write = true
 execute = false
-allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate"]
-write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate"]
+allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private"]
+write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private"]
 
 # Disk usage: /proc has no statvfs, so `df` is its one program (the node's
 # store runs it too).
@@ -88,11 +104,13 @@ type = "timer"
 
 # 0307: the node's and the peer's keys (the node's for field.seen, the peer's for
 # server3's gate challenge only). 0308: the gate's, which signs only its nonces.
+# 0348: the login's session-signing key (front-session; the front verifies with
+# its public half) and its TOTP secret (front-totp; checked by the key handler).
 # Root holds them only to hand them on, but under the key handler a block both
 # uses and delegates, so root can sign with them.
 [[handler]]
 type = "keys"
-keys = ["server2-node", "server2-peer", "server2-gate"]
+keys = ["server2-node", "server2-peer", "server2-gate", "front-session", "front-totp"]
 
 # 0307: there only to be narrowed: the node's door and forwarders message it
 # (senders children). Root itself exports no message handler, so a message to it
