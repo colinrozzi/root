@@ -226,8 +226,9 @@ them because a child can't exceed its spawner, and **root can use them**:
   key, as theater requires of a child's `server_tls`) and 0.0.0.0:80 (the
   front's redirect to https, nothing else), both behind the host's firewall
   until colin opens them; on loopback 127.0.0.1:8090 (the login),
-  127.0.0.1:8095 and 127.0.0.1:8096 (the public and private viewers), which
-  the front connects to, and 127.0.0.1:7801 and 127.0.0.1:7802 (the field
+  127.0.0.1:8095 and 127.0.0.1:8096 (the public and private viewers) and
+  127.0.0.1:8097 (the tree, tree-view; experiment 0350), which the front
+  connects to, and 127.0.0.1:7801 and 127.0.0.1:7802 (the field
   node's read-only listeners: the public scopes, and every scope but
   private/), which the viewers connect to, never the node's door on 7800; and connect to
   127.0.0.1:8402, the ACME client's HTTP-01 listener, where the redirect
