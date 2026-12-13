@@ -13,7 +13,8 @@
 # front on :443 and :80, colin's login, the two field viewers, and the field
 # node's two read-only listeners). As above, root holds them because a child
 # can't exceed its spawner (colin's rule: an actor grants what it holds), and
-# root can use them.
+# root can use them. HELD FOR 0350: 127.0.0.1:8097, the tree's (tree-view)
+# loopback listener, which the front connects to, the same way.
 name = "root"
 version = "0.5.0"
 package = "@ROOT_WASM@"
@@ -51,10 +52,12 @@ type = "self"
 # (the public scopes) and 127.0.0.1:7802 (every scope but private/), which
 # the viewers connect to, never the door on 7800; and 127.0.0.1:8402, the
 # ACME client's HTTP-01 listener, which the redirect proxies challenges to.
+# 0350: the tree (127.0.0.1:8097), loopback only, which the front connects to
+# at /personal/tree; the tree itself connects to nothing.
 [[handler]]
 type = "tcp"
-allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443", "0.0.0.0:443", "0.0.0.0:80", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802"]
-allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:7801", "127.0.0.1:7802", "127.0.0.1:8402"]
+allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443", "0.0.0.0:443", "0.0.0.0:80", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:8097", "127.0.0.1:7801", "127.0.0.1:7802"]
+allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:8097", "127.0.0.1:7801", "127.0.0.1:7802", "127.0.0.1:8402"]
 
 [handler.server_tls]
 enabled = true
