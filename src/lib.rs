@@ -91,6 +91,12 @@ pack_types! {
         truncated: bool,
     }
 
+    record file-metadata {
+        size: u64,
+        is-dir: bool,
+        read-only: bool,
+    }
+
     variant filesystem-error {
         not-found(string),
         permission-denied(string),
@@ -139,6 +145,7 @@ pack_types! {
         }
         theater:simple/filesystem {
             read-file: func(path: string) -> result<list<u8>, filesystem-error>,
+            metadata: func(path: string) -> result<file-metadata, filesystem-error>,
         }
         theater:simple/process {
             run: func(spec: spawn-spec, input: list<u8>, timeout-ms: option<u64>) -> result<run-output, string>,
@@ -191,6 +198,9 @@ fn tcp_close(connection_id: String) -> Value;
 
 #[import(module = "theater:simple/filesystem", name = "read-file")]
 fn fs_read_file(path: String) -> Value;
+
+#[import(module = "theater:simple/filesystem", name = "metadata")]
+fn fs_metadata(path: String) -> Value;
 
 #[import(module = "theater:simple/process", name = "run")]
 fn process_run(spec: Value, input: Vec<u8>, timeout_ms: Value) -> Value;
@@ -305,6 +315,9 @@ struct Child {
     manifest: String,
     /// running, stopped (by a stop here) or died (it ended any other way)
     state: &'static str,
+    /// Stopped by a `stop` command, a person's choice: `deploy` on a sha won't
+    /// start it again (lux), only `start` or `deploy NAME manifest`.
+    stopped_by_command: bool,
     /// The bytes it runs: the sha256 `deploy` checked, or `manifest` (its manifest's own package).
     package: String,
 }
@@ -989,6 +1002,12 @@ fn deploy(name: &str, source: &str, why: &str, by: &str) -> String {
     }
     let why = one_line(why);
     log(format!("root: deploy {} {} asked by {}{}", name, source, by, if why.is_empty() { String::new() } else { format!(" ({})", why) }));
+    // A child a person stopped stays stopped until a person starts it: a merge
+    // doesn't bring it back (lux). `manifest` is the host's own pin, so it may.
+    if source != "manifest" && root().children.iter().any(|c| c.name == name && c.stopped_by_command && c.state == "stopped") {
+        log(format!("root: deploy {} refused: stopped by a stop", name));
+        return format!("err {} is stopped", name);
+    }
     let package = if source == "manifest" {
         None
     } else {
@@ -997,6 +1016,22 @@ fn deploy(name: &str, source: &str, why: &str, by: &str) -> String {
             return String::from("err no packages directory (initial_state packages=): only manifest");
         }
         let path = format!("{}/{}.wasm", dir, source);
+        // Its size before its bytes, so a big file there (the deployer and the
+        // host user can write the directory) never lands in root's memory (lux).
+        let size = match res(fs_metadata(String::from(path.trim_start_matches('/')))) {
+            Ok(m) => match field(&m, "size") {
+                Some(Value::U64(n)) => *n,
+                _ => return String::from("err the package's size is unknown"),
+            },
+            Err(e) => {
+                log(format!("root: deploy {} refused: {}: {}", name, path, e));
+                return format!("err no package {}: {}", source, one_line(&e));
+            }
+        };
+        if size > MAX_PACKAGE as u64 {
+            log(format!("root: deploy {} refused: {} is {} bytes", name, path, size));
+            return format!("err the package is over {} bytes", MAX_PACKAGE);
+        }
         let wasm = match res(fs_read_file(String::from(path.trim_start_matches('/')))) {
             Ok(v) => bytes(&v),
             Err(e) => {
@@ -1096,7 +1131,7 @@ fn spawn_child(name: &str, text: String, package: Option<(Vec<u8>, String)>) -> 
     log(format!("root: started {} as {} (package {})", name, id, package));
     let r = root();
     r.children.retain(|c| c.name != name);
-    r.children.push(Child { name: name.to_string(), id: id.clone(), manifest, state, package });
+    r.children.push(Child { name: name.to_string(), id: id.clone(), manifest, state, stopped_by_command: false, package });
     prune();
     format!("ok {}", id)
 }
@@ -1173,6 +1208,7 @@ fn stop(name: &str, by: &str) -> String {
     match res(runtime_stop_actor(id.clone())) {
         Ok(_) => {
             r.children[i].state = "stopped";
+            r.children[i].stopped_by_command = true;
             log(format!("root: stopped {} ({})", name, id));
             String::from("ok")
         }

@@ -180,6 +180,16 @@ expect list "hello [^ ]+ stopped package=manifest"   # a failed spawn leaves it 
 grep -q "root: start hello failed: " "$dir/log" || fail "a failed deploy spawn isn't logged"
 echo "ok: a deploy whose spawn fails leaves the child stopped"
 expect_as deployer "deploy hello $good" '^ok [0-9a-f-]+$'
+# its size is checked before its bytes are read: a file over 16 MiB never lands in root's memory
+big=$(printf 'big' | sha256sum | cut -d' ' -f1); truncate -s 17M "$pkgs/$big.wasm"
+expect_as deployer "deploy hello $big" '^err the package is over 16777216 bytes$'
+expect list "hello [^ ]+ running package=$good"
+# a child a person stopped stays stopped: deploy on a sha refuses, manifest (the host's pin) may start it
+expect 'stop hello' '^ok$'
+expect_as deployer "deploy hello $good" '^err hello is stopped$'
+expect list "hello [^ ]+ stopped package=$good"
+expect_as deployer 'deploy hello manifest' '^ok [0-9a-f-]+$'
+expect_as deployer "deploy hello $good" '^ok [0-9a-f-]+$'
 
 # --- the way in
 got=$(askas admin --pin 0000000000000000000000000000000000000000000000000000000000000000 -- status)

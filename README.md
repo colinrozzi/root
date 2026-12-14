@@ -114,13 +114,15 @@ root from starting), `admin` (everything). Anything not granted is refused.
 **Deploy** (host's docs/0354-deployer.md): the way a deployer ships a merge
 without a host PR, while the manifest, and so every grant, stays the host's.
 `deploy NAME SHA256` builds the path `<packages>/<SHA256>.wasm` itself from the
-checked 64-hex sha (never a path from the request), reads it (at most 16 MiB),
-hashes it, and refuses unless the hash matches; then it reads and checks
+checked 64-hex sha (never a path from the request), checks its size (at most
+16 MiB, before it reads a byte), reads it, hashes it, and refuses unless the hash matches; then it reads and checks
 NAME's manifest exactly as `start` does, stops NAME if it runs, and spawns the
 manifest's text with **the bytes it hashed** (theater's `spawn` takes them
 before the manifest's `package`), so a file changed after the check changes
 nothing. `deploy NAME manifest` does the same on the manifest's own package
-(the host's pin). A missing or incomplete manifest, a missing file or a
+(the host's pin). A child stopped by `stop`, a person's choice, stays
+stopped: `deploy` on a sha answers `err NAME is stopped`, and only `start` or
+`deploy NAME manifest` starts it again. A missing or incomplete manifest, a missing file or a
 mismatch leaves the running child as it was; a spawn that fails leaves it
 stopped, and putting something back is the caller's next `deploy`: root keeps
 no state on disk. WHY is free text, logged (`root: deploy NAME SHA256 asked by
@@ -345,7 +347,9 @@ Theater (flake.lock), with a throwaway certificate and allowlist, the client
   running child (stopped, then a new one); `package=` in `list`; a missing
   file, a hash mismatch, a bad sha and an incomplete manifest refused with the
   running child untouched; a spawn failure leaving it stopped; `manifest` as
-  the source; `deploy:NAME` allowing only that child; `deploy:*` in an
+  the source; a file over 16 MiB refused before it's read; a child stopped by
+  `stop` not started by a deploy on a sha, but by `manifest`; `deploy:NAME`
+  allowing only that child; `deploy:*` in an
   allowlist stopping root;
 - **the children:** start, list, a second start refused, stop; a child that
   ends at once and one that ends a second later (its monitor reports it) both
