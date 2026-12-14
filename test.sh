@@ -158,6 +158,9 @@ missing=$(printf 'y' | sha256sum | cut -d' ' -f1)
 expect_as deployer "deploy late $good" '^err not allowed$'
 expect_as deployer 'start hello' '^err not allowed$'
 expect_as operator "deploy hello $good" '^err not allowed$'
+# hello was stopped by a stop above: a deploy on a sha leaves it stopped, so start it first
+expect_as deployer "deploy hello $good merge 1234abcd" '^err hello is stopped$'
+expect 'start hello' '^ok [0-9a-f-]+$'
 expect_as deployer "deploy hello $good merge 1234abcd" '^ok [0-9a-f-]+$'
 expect list "hello [^ ]+/hello\\.toml running package=$good"
 grep -q "root: deploy hello $good asked by deployer (merge 1234abcd)$" "$dir/log" || fail "a deploy isn't logged with its key and why"
