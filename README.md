@@ -269,6 +269,24 @@ The node, the login and the viewers listen on loopback only. The public
 listeners besides root's own are the gate's and the front's, behind the host's
 firewall until colin opens them.
 
+### Held for 0354: the deployer
+
+The deployer's grants (host's docs/0354-deployer.md), marked "0354" in
+manifest.toml, held as above, and **root can use them**:
+
+- **http-client:** `allowed_hosts` github.com and
+  release-assets.githubusercontent.com (release downloads redirect there).
+  Root imports no http-client; every other child's manifest disallows
+  `http_client`;
+- **tcp:** connect to 127.0.0.1:7900, root's own way in (the deployer upgrades
+  to TLS itself and authenticates like any client);
+- **filesystem:** read-write /var/lib/host/deployer (its packages and state).
+  So root could write a package itself; `deploy` only reads and hashes;
+- **keys:** `deployer-root`, which signs only root's challenges;
+- **autostart:** `deployer`, last.
+
+Root's own new grant is read on /var/lib/host/deployer/packages, for `deploy`.
+
 **What it keeps:** the children, in memory. After a restart the list is
 empty, and children it started earlier are out of its reach (Theater's
 `children` grant, 0284). Under `theater spawn`, root ending ends the process,
