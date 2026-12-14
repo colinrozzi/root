@@ -27,6 +27,7 @@ host=@HOST_NAME@
 manifests=/etc/host/manifests             start NAME runs <manifests>/NAME.toml
 allowlist=/etc/host/root/allowlist        the keys that may connect
 cert=/var/lib/host/tls/cert.pem           the certificate it serves
+packages=/var/lib/host/deployer/packages  where deploy NAME SHA256 reads <SHA256>.wasm (0354)
 autostart=field-node,...                  children it starts at its own start
 ```
 
@@ -86,10 +87,13 @@ one command per line, each checked against the key's rights:
 
 ```
 status        ok uptime_s=.. load=1m,5m,15m mem_total_kb=.. mem_available_kb=.. disk_total_kb=.. disk_used_kb=.. disk_avail_kb=..
-list          ok <n>, then n lines: <id> <name> <manifest> <state>   (running, stopped or died)
+list          ok <n>, then n lines: <id> <name> <manifest> <state> package=<sha256|manifest>
+              (state: running, stopped or died; package: the bytes it runs)
 logs          ok <n>, then root's last n log lines (up to 200)
 start NAME    ok <id>   runs <manifests>/NAME.toml; NAME is [a-z0-9-]{1,32}
 stop NAME     ok        stops the running child NAME
+deploy NAME SHA256|manifest [WHY...]
+              ok <id>   restarts NAME from <manifests>/NAME.toml on other bytes (below)
 ```
 
 A command the key isn't granted gets `err not allowed`; anything that fails
@@ -104,7 +108,26 @@ deploy     <64 hex>                                            read
 ```
 
 Rights: `read` (status, list, logs), `start:NAME` or `start:*`, `stop:NAME`
-or `stop:*`, `admin` (everything). Anything not granted is refused.
+or `stop:*`, `deploy:NAME` (one child each; an allowlist with `deploy:*` stops
+root from starting), `admin` (everything). Anything not granted is refused.
+
+**Deploy** (host's docs/0354-deployer.md): the way a deployer ships a merge
+without a host PR, while the manifest, and so every grant, stays the host's.
+`deploy NAME SHA256` builds the path `<packages>/<SHA256>.wasm` itself from the
+checked 64-hex sha (never a path from the request), reads it (at most 16 MiB),
+hashes it, and refuses unless the hash matches; then it reads and checks
+NAME's manifest exactly as `start` does, stops NAME if it runs, and spawns the
+manifest's text with **the bytes it hashed** (theater's `spawn` takes them
+before the manifest's `package`), so a file changed after the check changes
+nothing. `deploy NAME manifest` does the same on the manifest's own package
+(the host's pin). A missing or incomplete manifest, a missing file or a
+mismatch leaves the running child as it was; a spawn that fails leaves it
+stopped, and putting something back is the caller's next `deploy`: root keeps
+no state on disk. WHY is free text, logged (`root: deploy NAME SHA256 asked by
+deployer (WHY)`) and never parsed. A package's bytes pass through packr values
+in root and in theater, a value per byte, so a deploy costs memory well beyond
+its size, and root's memory keeps that high-water mark (wasm memory doesn't
+shrink); the 16 MiB cap bounds it.
 
 **Limits:** 10 s from the handshake to a good `auth` (`auth_timeout_ms`),
 300 s idle after it (`idle_timeout_ms`), 16 connections at once, lines of
@@ -300,6 +323,12 @@ Theater (flake.lock), with a throwaway certificate and allowlist, the client
   `err limited`;
 - **rights:** `read` can status, list and logs but not start;
   `start:hello stop:hello` can do just that; `admin` everything;
+- **deploy:** a deploy on bytes from the packages directory, and again on a
+  running child (stopped, then a new one); `package=` in `list`; a missing
+  file, a hash mismatch, a bad sha and an incomplete manifest refused with the
+  running child untouched; a spawn failure leaving it stopped; `manifest` as
+  the source; `deploy:NAME` allowing only that child; `deploy:*` in an
+  allowlist stopping root;
 - **the children:** start, list, a second start refused, stop; a child that
   ends at once and one that ends a second later (its monitor reports it) both
   list as died; bad names, missing manifests, and manifests without a tcp or
