@@ -120,15 +120,15 @@ expect_as operator 'start hello' '^ok [0-9a-f-]+$'
 expect_as operator 'stop hello' '^ok$'
 
 # --- children, as admin (v0's checks)
-expect list $'^ok 2\n.* auto .* running\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped package=manifest$'
+expect list $'^ok 2\n.* auto .* running package=manifest\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped package=manifest$'
 expect 'start hello' '^ok [0-9a-f-]+$'
-expect list $'^ok 2\n.* auto .* running\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running package=manifest$'
+expect list $'^ok 2\n.* auto .* running package=manifest\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running package=manifest$'
 expect 'start hello' '^err hello is already running'
 expect 'stop hello' '^ok$'
 expect 'stop hello' '^err no running child named hello$'
 expect 'start early' '^ok [0-9a-f-]+$'
 for _ in $(seq 1 20); do ask list | grep -q ' early .* died package=manifest$' && break; sleep 0.5; done
-expect list $'^ok 3\n.* auto .*\n.* hello .* stopped\n[0-9a-f-]+ early [^ ]+ died package=manifest$'
+expect list $'^ok 3\n.* auto .*\n.* hello .* stopped package=manifest\n[0-9a-f-]+ early [^ ]+ died package=manifest$'
 grep -q "root: child early .* died" "$dir/log" || fail "a death isn't logged"
 # one that ends a second after it started: the monitor reports it
 expect 'start late' '^ok [0-9a-f-]+$'
