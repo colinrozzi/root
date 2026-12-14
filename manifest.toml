@@ -15,8 +15,14 @@
 # can't exceed its spawner (colin's rule: an actor grants what it holds), and
 # root can use them. HELD FOR 0350: 127.0.0.1:8097, the tree's (tree-view)
 # loopback listener, which the front connects to, the same way.
+#
+# HELD FOR 0354: the entries marked "0354" are the deployer's grants (host's
+# docs/0354-deployer.md), held the same way, and root can use them: https to
+# github.com and release-assets.githubusercontent.com (the deployer reads
+# releases there), a connect to its own way in on 127.0.0.1:7900, the
+# deployer's key `deployer-root`, and read-write /var/lib/host/deployer.
 name = "root"
-version = "0.5.0"
+version = "0.6.0"
 package = "@ROOT_WASM@"
 # One key=value per line. listen: its one listener (TLS); host: its name, as
 # clients sign it; manifests: where `start NAME` finds <NAME>.toml; allowlist:
@@ -24,13 +30,17 @@ package = "@ROOT_WASM@"
 # handler serves (its sha256 is signed). All root-owned except cert, which the
 # host makes with its key on first boot. autostart: children it starts at its
 # own start, each by name from the manifest directory, exactly as start does.
+# packages: where `deploy NAME SHA256` reads <SHA256>.wasm, the deployer's
+# directory (0354); root reads it only, hashes each file itself, and spawns the
+# bytes it hashed under the host's manifest.
 initial_state = """
 listen=[::]:7900
 host=@HOST_NAME@
 manifests=/etc/host/manifests
 allowlist=/etc/host/root/allowlist
 cert=/var/lib/host/tls/cert.pem
-autostart=field-node,field-peer,field-gate,login,front,front-redirect,viewer-public,viewer-private
+packages=/var/lib/host/deployer/packages
+autostart=field-node,field-peer,field-gate,login,front,front-redirect,viewer-public,viewer-private,deployer
 """
 
 [[handler]]
@@ -54,10 +64,12 @@ type = "self"
 # ACME client's HTTP-01 listener, which the redirect proxies challenges to.
 # 0350: the tree (127.0.0.1:8097), loopback only, which the front connects to
 # at /personal/tree; the tree itself connects to nothing.
+# 0354: 127.0.0.1:7900, root's own way in, which the deployer connects to (it
+# upgrades to TLS itself, verifying root's certificate for the host's name).
 [[handler]]
 type = "tcp"
 allowed_listen = ["[::]:7900", "127.0.0.1:7800", "0.0.0.0:7443", "0.0.0.0:443", "0.0.0.0:80", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:8097", "127.0.0.1:7801", "127.0.0.1:7802"]
-allowed_connect = ["127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:8097", "127.0.0.1:7801", "127.0.0.1:7802", "127.0.0.1:8402"]
+allowed_connect = ["127.0.0.1:7900", "127.0.0.1:7800", "new.colinrozzi.com:7443", "127.0.0.1:8090", "127.0.0.1:8095", "127.0.0.1:8096", "127.0.0.1:8097", "127.0.0.1:7801", "127.0.0.1:7802", "127.0.0.1:8402"]
 
 [handler.server_tls]
 enabled = true
@@ -80,6 +92,9 @@ skip_verify = false
 # 0348: read-write /var/lib/host/login (the login's password hash and last TOTP
 # step), /var/lib/host/viewer-public and /var/lib/host/viewer-private (each
 # viewer's state); none holds /var/lib/host/keys.
+# 0354: read-write /var/lib/host/deployer, the deployer's (packages/, its state).
+# Root's own (0354): read /var/lib/host/deployer/packages, the bytes `deploy`
+# hashes and spawns; never written by root.
 [[handler]]
 type = "filesystem"
 path = "/"
@@ -90,8 +105,8 @@ type = "restrict"
 read = true
 write = true
 execute = false
-allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private"]
-write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private"]
+allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private", "/var/lib/host/deployer"]
+write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private", "/var/lib/host/deployer"]
 
 # Disk usage: /proc has no statvfs, so `df` is its one program (the node's
 # store runs it too).
@@ -110,11 +125,12 @@ type = "timer"
 # server3's gate challenge only). 0308: the gate's, which signs only its nonces.
 # 0348: the login's session-signing key (front-session; the front verifies with
 # its public half) and its TOTP secret (front-totp; checked by the key handler).
-# Root holds them only to hand them on, but under the key handler a block both
-# uses and delegates, so root can sign with them.
+# 0354: the deployer's, which signs only root's challenges. Root holds them
+# only to hand them on, but under the key handler a block both uses and
+# delegates, so root can sign with them.
 [[handler]]
 type = "keys"
-keys = ["server2-node", "server2-peer", "server2-gate", "front-session", "front-totp"]
+keys = ["server2-node", "server2-peer", "server2-gate", "front-session", "front-totp", "deployer-root"]
 
 # 0307: there only to be narrowed: the node's door and forwarders message it
 # (senders children). Root itself exports no message handler, so a message to it
@@ -131,6 +147,13 @@ type = "runtime"
 [permission_policy.runtime]
 type = "restrict"
 config = { inspect = false, mutate = false, children = true }
+
+# 0354: only for the deployer to narrow: it reads releases on github.com, which
+# redirects downloads to release-assets.githubusercontent.com. Root imports no
+# http-client; every other child's manifest disallows http_client.
+[[handler]]
+type = "http-client"
+allowed_hosts = ["github.com", "release-assets.githubusercontent.com"]
 
 # Told when a child ends.
 [[handler]]

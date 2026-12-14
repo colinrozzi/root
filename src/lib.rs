@@ -23,14 +23,18 @@
 //!
 //! ```text
 //! status        ok uptime_s=.. load=1m,5m,15m mem_total_kb=.. mem_available_kb=.. disk_total_kb=.. disk_used_kb=.. disk_avail_kb=..
-//! list          ok <n>, then n lines: <id> <name> <manifest> <state>   (state: running, stopped or died)
+//! list          ok <n>, then n lines: <id> <name> <manifest> <state> package=<sha256|manifest>
+//!               (state: running, stopped or died; package: the bytes it runs)
 //! logs          ok <n>, then root's last n log lines
 //! start NAME    ok <id>   starts <manifests>/<NAME>.toml; NAME is [a-z0-9-]{1,32}
 //! stop NAME     ok        stops the running child NAME
+//! deploy NAME SHA256|manifest [WHY...]
+//!               ok <id>   restarts NAME from the same manifest on <packages>/<SHA256>.wasm,
+//!                         hashed here, or on the manifest's own package (0354)
 //! ```
 //!
 //! Rights: `read` (status, list, logs), `start:NAME` or `start:*`, `stop:NAME`
-//! or `stop:*`, `admin` (all of them). A command a key isn't granted gets
+//! or `stop:*`, `deploy:NAME` (never `*`), `admin` (all of them). A command a key isn't granted gets
 //! `err not allowed`; anything that fails answers `err <why>` on one line.
 //!
 //! Limits: 10 s from the TLS handshake to a good `auth`, 300 s idle after it,
@@ -87,6 +91,12 @@ pack_types! {
         truncated: bool,
     }
 
+    record file-metadata {
+        size: u64,
+        is-dir: bool,
+        read-only: bool,
+    }
+
     variant filesystem-error {
         not-found(string),
         permission-denied(string),
@@ -135,6 +145,7 @@ pack_types! {
         }
         theater:simple/filesystem {
             read-file: func(path: string) -> result<list<u8>, filesystem-error>,
+            metadata: func(path: string) -> result<file-metadata, filesystem-error>,
         }
         theater:simple/process {
             run: func(spec: spawn-spec, input: list<u8>, timeout-ms: option<u64>) -> result<run-output, string>,
@@ -188,6 +199,9 @@ fn tcp_close(connection_id: String) -> Value;
 #[import(module = "theater:simple/filesystem", name = "read-file")]
 fn fs_read_file(path: String) -> Value;
 
+#[import(module = "theater:simple/filesystem", name = "metadata")]
+fn fs_metadata(path: String) -> Value;
+
 #[import(module = "theater:simple/process", name = "run")]
 fn process_run(spec: Value, input: Vec<u8>, timeout_ms: Value) -> Value;
 
@@ -229,6 +243,9 @@ struct Settings {
     /// nothing `start` couldn't). Root keeps its children in memory, so
     /// without this a restart or a deploy leaves them stopped.
     autostart: Vec<String>,
+    /// Where `deploy NAME SHA256` reads `<SHA256>.wasm` (the deployer's
+    /// directory, 0354). Empty: `deploy` takes only `manifest`.
+    packages: String,
 }
 
 const MAX_CONNS: usize = 16;
@@ -246,6 +263,10 @@ const MAX_ENDED: usize = 32;
 /// Log lines `logs` can show.
 const MAX_LOGS: usize = 200;
 const DF_TIMEOUT_MS: u64 = 5_000;
+/// The largest package `deploy` reads. Its bytes pass through packr values (a
+/// value per byte, in root's memory and theater's), so this bounds that, and
+/// root's memory keeps its high-water mark; today's packages are about 2 MiB.
+const MAX_PACKAGE: usize = 16 * 1024 * 1024;
 const TICK_MS: u64 = 1_000;
 const CONTEXT: &str = "root-auth-v1";
 
@@ -257,6 +278,8 @@ enum Right {
     /// `None` is `*`: any child.
     Start(Option<String>),
     Stop(Option<String>),
+    /// Always one child: there is no `deploy:*` (0354, lux).
+    Deploy(String),
     Admin,
 }
 
@@ -292,6 +315,11 @@ struct Child {
     manifest: String,
     /// running, stopped (by a stop here) or died (it ended any other way)
     state: &'static str,
+    /// Stopped by a `stop` command, a person's choice: `deploy` on a sha won't
+    /// start it again (lux), only `start` or `deploy NAME manifest`.
+    stopped_by_command: bool,
+    /// The bytes it runs: the sha256 `deploy` checked, or `manifest` (its manifest's own package).
+    package: String,
 }
 
 struct Root {
@@ -468,6 +496,7 @@ fn start_up(config: Value) -> Result<(), String> {
         auth_timeout_ms: 10_000,
         idle_timeout_ms: 300_000,
         autostart: Vec::new(),
+        packages: String::new(),
     };
     if let Value::String(text) = &config {
         for line in text.lines() {
@@ -479,6 +508,7 @@ fn start_up(config: Value) -> Result<(), String> {
                 "manifests" => s.manifests = v.trim_end_matches('/').to_string(),
                 "allowlist" => s.allowlist = v,
                 "cert" => s.cert = v,
+                "packages" => s.packages = v.trim_end_matches('/').to_string(),
                 "autostart" => {
                     for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                         if !valid_name(name) {
@@ -573,7 +603,9 @@ fn parse_allowlist(text: &str) -> Result<Vec<Key>, String> {
                     Some(("stop", "*")) => Right::Stop(None),
                     Some(("start", c)) if valid_name(c) => Right::Start(Some(c.to_string())),
                     Some(("stop", c)) if valid_name(c) => Right::Stop(Some(c.to_string())),
-                    _ => return Err(bad("a right is read, start:NAME, start:*, stop:NAME, stop:* or admin")),
+                    Some(("deploy", "*")) => return Err(bad("deploy takes one child per right: deploy:NAME, never deploy:*")),
+                    Some(("deploy", c)) if valid_name(c) => Right::Deploy(c.to_string()),
+                    _ => return Err(bad("a right is read, start:NAME, start:*, stop:NAME, stop:*, deploy:NAME or admin")),
                 },
             };
             rights.push(right);
@@ -800,7 +832,7 @@ fn allowed(key: &Key, verb: &str, arg: Option<&str>) -> bool {
         (Right::Admin, _) => true,
         (Right::Read, "status" | "list" | "logs") => true,
         (Right::Start(None), "start") | (Right::Stop(None), "stop") => true,
-        (Right::Start(Some(c)), "start") | (Right::Stop(Some(c)), "stop") => arg == Some(c.as_str()),
+        (Right::Start(Some(c)), "start") | (Right::Stop(Some(c)), "stop") | (Right::Deploy(c), "deploy") => arg == Some(c.as_str()),
         _ => false,
     })
 }
@@ -814,18 +846,22 @@ fn command(line: &str, key: usize) -> String {
     let answer = match (verb, args.as_slice()) {
         ("status" | "list" | "logs", []) if !allowed(k, verb, None) => String::from("err not allowed"),
         ("start" | "stop", [child]) if !allowed(k, verb, Some(child)) => String::from("err not allowed"),
+        ("deploy", [child, ..]) if !allowed(k, verb, Some(child)) => String::from("err not allowed"),
         ("status", []) => status(),
         ("list", []) => list(),
         ("logs", []) => logs(),
         ("start", [child]) => start(child, &name),
         ("stop", [child]) => stop(child, &name),
+        ("deploy", [child, source, why @ ..]) => deploy(child, source, &why.join(" "), &name),
         ("status" | "list" | "logs", _) => String::from("err takes no arguments"),
         ("start" | "stop", _) => format!("err usage: {} NAME", verb),
-        _ => String::from("err unknown command (status, list, logs, start NAME, stop NAME)"),
+        ("deploy", _) => String::from("err usage: deploy NAME SHA256|manifest [WHY...]"),
+        _ => String::from("err unknown command (status, list, logs, start NAME, stop NAME, deploy NAME SHA256|manifest)"),
     };
     let shown = match (verb, args.as_slice()) {
         ("status" | "list" | "logs", _) => String::from(verb),
         ("start" | "stop", [child]) if valid_name(child) => format!("{} {}", verb, child),
+        ("deploy", [child, source, ..]) if valid_name(child) && valid_source(source) => format!("deploy {} {}", child, source),
         _ => String::from("(a bad command)"),
     };
     log(format!("root: {}: {} -> {}", name, shown, answer.lines().next().unwrap_or("")));
@@ -927,7 +963,7 @@ fn list() -> String {
     let r = root();
     let mut out = format!("ok {}", r.children.len());
     for c in &r.children {
-        out.push_str(&format!("\n{} {} {} {}", c.id, c.name, c.manifest, c.state));
+        out.push_str(&format!("\n{} {} {} {} package={}", c.id, c.name, c.manifest, c.state, c.package));
     }
     out
 }
@@ -941,25 +977,141 @@ fn start(name: &str, by: &str) -> String {
     if !valid_name(name) {
         return String::from("err a name is [a-z0-9-]{1,32}");
     }
-    let r = root();
-    if let Some(c) = r.children.iter().find(|c| c.name == name && c.state == "running") {
+    if let Some(c) = root().children.iter().find(|c| c.name == name && c.state == "running") {
         return format!("err {} is already running as {}", name, c.id);
     }
-    let manifest = format!("{}/{}.toml", r.settings.manifests, name);
-    log(format!("root: start {} ({}) asked by {}", name, manifest, by));
+    log(format!("root: start {} ({}/{}.toml) asked by {}", name, root().settings.manifests, name, by));
+    launch(name, None)
+}
+
+/// `deploy NAME SOURCE [WHY]` (0354): restart NAME from its manifest, as `start`
+/// does, on other bytes: `<packages>/<SOURCE>.wasm`, which root reads and hashes
+/// itself and spawns as the bytes it hashed (theater's spawn takes them before
+/// the manifest's package), so a file changed after the check changes nothing;
+/// or, with SOURCE `manifest`, the manifest's own package. The path is built
+/// here from a checked sha256, never taken from the request. Only the bytes
+/// come from the deployer: the manifest, and so every grant, is the host's.
+/// Root keeps no state on disk: a spawn that fails leaves NAME stopped, and
+/// putting something back is the caller's next `deploy`. WHY is only logged.
+fn deploy(name: &str, source: &str, why: &str, by: &str) -> String {
+    if !valid_name(name) {
+        return String::from("err a name is [a-z0-9-]{1,32}");
+    }
+    if !valid_source(source) {
+        return String::from("err the package is 64 lowercase hex (a sha256) or manifest");
+    }
+    let why = one_line(why);
+    log(format!("root: deploy {} {} asked by {}{}", name, source, by, if why.is_empty() { String::new() } else { format!(" ({})", why) }));
+    // A child a person stopped stays stopped until a person starts it: a merge
+    // doesn't bring it back (lux). `manifest` is the host's own pin, so it may.
+    if source != "manifest" && root().children.iter().any(|c| c.name == name && c.stopped_by_command && c.state == "stopped") {
+        log(format!("root: deploy {} refused: stopped by a stop", name));
+        return format!("err {} is stopped", name);
+    }
+    let package = if source == "manifest" {
+        None
+    } else {
+        let dir = &root().settings.packages;
+        if dir.is_empty() {
+            return String::from("err no packages directory (initial_state packages=): only manifest");
+        }
+        let path = format!("{}/{}.wasm", dir, source);
+        // Its size before its bytes, so a big file there (the deployer and the
+        // host user can write the directory) never lands in root's memory (lux).
+        let size = match res(fs_metadata(String::from(path.trim_start_matches('/')))) {
+            Ok(m) => match field(&m, "size") {
+                Some(Value::U64(n)) => *n,
+                _ => return String::from("err the package's size is unknown"),
+            },
+            Err(e) => {
+                log(format!("root: deploy {} refused: {}: {}", name, path, e));
+                return format!("err no package {}: {}", source, one_line(&e));
+            }
+        };
+        if size > MAX_PACKAGE as u64 {
+            log(format!("root: deploy {} refused: {} is {} bytes", name, path, size));
+            return format!("err the package is over {} bytes", MAX_PACKAGE);
+        }
+        let wasm = match res(fs_read_file(String::from(path.trim_start_matches('/')))) {
+            Ok(v) => bytes(&v),
+            Err(e) => {
+                log(format!("root: deploy {} refused: {}: {}", name, path, e));
+                return format!("err no package {}: {}", source, one_line(&e));
+            }
+        };
+        if wasm.len() > MAX_PACKAGE {
+            log(format!("root: deploy {} refused: {} is {} bytes", name, path, wasm.len()));
+            return format!("err the package is over {} bytes", MAX_PACKAGE);
+        }
+        let got = hex(&Sha256::digest(&wasm));
+        if got != source {
+            log(format!("root: deploy {} refused: {} hashes to {}", name, path, got));
+            return format!("err the package's sha256 is {}, not {}", got, source);
+        }
+        Some((wasm, got))
+    };
+    // The manifest is read and checked before anything stops, so a missing or
+    // incomplete one leaves the running child as it was.
+    let text = match manifest_text(name) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Some(c) = root().children.iter().find(|c| c.name == name && c.state == "running") {
+        let id = c.id.clone();
+        match res(runtime_stop_actor(id.clone())) {
+            Ok(_) => {
+                if let Some(c) = root().children.iter_mut().find(|c| c.id == id) {
+                    c.state = "stopped";
+                }
+                log(format!("root: stopped {} ({}) for the deploy", name, id));
+            }
+            Err(e) => {
+                log(format!("root: deploy {}: stop {} failed: {}", name, id, e));
+                return format!("err stopping {}: {}", id, one_line(&e));
+            }
+        }
+    }
+    spawn_child(name, text, package)
+}
+
+fn valid_source(s: &str) -> bool {
+    s == "manifest" || unhex::<32>(s).is_some()
+}
+
+/// `<manifests>/<NAME>.toml`, read and checked (`explicit`), or the `err` to answer.
+fn manifest_text(name: &str) -> Result<String, String> {
+    let manifest = format!("{}/{}.toml", root().settings.manifests, name);
     let text = match read_file(&manifest) {
         Ok(t) => t,
         Err(e) => {
             log(format!("root: start {} refused: {}", name, e));
-            return format!("err no manifest for {}: {}", name, one_line(&e));
+            return Err(format!("err no manifest for {}: {}", name, one_line(&e)));
         }
     };
     if let Err(e) = explicit(&text) {
         log(format!("root: start {} refused: {}", name, e));
-        return format!("err {}", e);
+        return Err(format!("err {}", e));
     }
+    Ok(text)
+}
+
+fn launch(name: &str, package: Option<(Vec<u8>, String)>) -> String {
+    match manifest_text(name) {
+        Ok(text) => spawn_child(name, text, package),
+        Err(e) => e,
+    }
+}
+
+/// Spawn NAME from the manifest text already checked, on PACKAGE's bytes if
+/// given, monitor it and record it.
+fn spawn_child(name: &str, text: String, package: Option<(Vec<u8>, String)>) -> String {
+    let manifest = format!("{}/{}.toml", root().settings.manifests, name);
+    let (wasm, package) = match package {
+        Some((wasm, sha)) => (Some(wasm), sha),
+        None => (None, String::from("manifest")),
+    };
     // The text it checked is the text that runs: spawned inline, not reread.
-    let id = match res(runtime_spawn(format!("inline:{}", text), None, None)) {
+    let id = match res(runtime_spawn(format!("inline:{}", text), None, wasm)) {
         Ok(Value::String(id)) => id,
         Ok(_) => return String::from("err spawn answered without an id"),
         Err(e) => {
@@ -976,9 +1128,10 @@ fn start(name: &str, by: &str) -> String {
             "died"
         }
     };
-    log(format!("root: started {} as {}", name, id));
+    log(format!("root: started {} as {} (package {})", name, id, package));
+    let r = root();
     r.children.retain(|c| c.name != name);
-    r.children.push(Child { name: name.to_string(), id: id.clone(), manifest, state });
+    r.children.push(Child { name: name.to_string(), id: id.clone(), manifest, state, stopped_by_command: false, package });
     prune();
     format!("ok {}", id)
 }
@@ -1055,6 +1208,7 @@ fn stop(name: &str, by: &str) -> String {
     match res(runtime_stop_actor(id.clone())) {
         Ok(_) => {
             r.children[i].state = "stopped";
+            r.children[i].stopped_by_command = true;
             log(format!("root: stopped {} ({})", name, id));
             String::from("ok")
         }

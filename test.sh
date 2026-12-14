@@ -10,7 +10,12 @@
 #   wrong name or another CA is refused, the built-in public roots refuse a
 #   private CA, and with a pin and a CA either one passes;
 # - rights: read can status, list and logs but not start; start:hello and
-#   stop:hello can do just that; admin can do everything;
+#   stop:hello can do just that; deploy:hello only deploy hello; admin can do everything;
+# - deploy (0354): a child restarted on bytes from the packages directory, which
+#   root hashes and spawns itself, or on its manifest's package; a missing file,
+#   a hash mismatch, a bad sha, a spawn failure (left stopped) and an incomplete
+#   manifest (the running child untouched) are refused; deploy:* in an allowlist
+#   stops root from starting;
 # - the children (as v0): start, list, stop, deaths, refusals of bad names,
 #   missing manifests, and manifests without a tcp or runtime block;
 # - the log names each connection's key and each command's outcome.
@@ -26,7 +31,7 @@ fail() { echo "FAIL: $*"; echo "--- theater log:"; cat "$dir/log"; exit 1; }
 # A certificate for testhost from a throwaway CA, so the client can trust it by
 # pin or by CA (a host's is Let's Encrypt's, or one it makes itself), another CA
 # for the refusals, and keys.
-mkdir "$dir/manifests" "$dir/tls" "$dir/field-node" "$dir/field-peer"
+mkdir -p "$dir/manifests" "$dir/tls" "$dir/field-node" "$dir/field-peer" "$dir/deployer/packages"
 for ca in ca other-ca; do
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=$ca" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
@@ -40,12 +45,13 @@ openssl x509 -req -in "$dir/tls/cert.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key"
 pin=$("$client" fingerprint "$dir/tls/cert.pem")
 [ "$pin" = "$(openssl x509 -in "$dir/tls/cert.pem" -outform DER | sha256sum | cut -d' ' -f1)" ] \
   || { echo "FAIL: root fingerprint disagrees with openssl"; exit 1; }
-for k in admin reader operator stranger; do "$client" keygen "$dir/$k.key" > "$dir/$k.pub"; done
+for k in admin reader operator deployer stranger; do "$client" keygen "$dir/$k.key" > "$dir/$k.pub"; done
 cat > "$dir/allowlist" <<EOF
 # name public-key rights...
 admin $(cat "$dir/admin.pub") admin
 reader $(cat "$dir/reader.pub") read
 operator $(cat "$dir/operator.pub") start:hello stop:hello
+deployer $(cat "$dir/deployer.pub") read deploy:hello
 EOF
 
 # The committed manifest, with the paths, the name and the port filled in, and
@@ -80,7 +86,7 @@ for _ in $(seq 1 60); do
   kill -0 "$pid" 2>/dev/null || fail "theater exited before the root listened"
   sleep 0.5
 done
-grep -q "root: listening on 127.0.0.1:$port (TLS) as host testhost, cert sha256 $pin, keys: admin reader operator" "$dir/log" \
+grep -q "root: listening on 127.0.0.1:$port (TLS) as host testhost, cert sha256 $pin, keys: admin reader operator deployer" "$dir/log" \
   || fail "the root never listened, or doesn't say its pin and keys"
 # autostart: each started at root's start, a missing one reported, root up regardless
 grep -q "root: autostart auto -> ok " "$dir/log" || fail "autostart didn't start auto"
@@ -105,7 +111,7 @@ expect() { expect_as admin "$1" "$2"; }
 # --- rights
 expect status '^ok uptime_s=[0-9.]+ load=[0-9.]+,[0-9.]+,[0-9.]+ mem_total_kb=[0-9]+ mem_available_kb=[0-9]+ disk_total_kb=[0-9]+ disk_used_kb=[0-9]+ disk_avail_kb=[0-9]+$'
 expect_as reader status '^ok uptime_s='
-expect_as reader list $'^ok 1\n[0-9a-f-]+ auto [^ ]+/auto\\.toml running$'
+expect_as reader list $'^ok 1\n[0-9a-f-]+ auto [^ ]+/auto\\.toml running package=manifest$'
 expect_as reader logs $'^ok [0-9]+\n.*root: listening'
 expect_as reader 'start hello' '^err not allowed$'
 expect_as operator status '^err not allowed$'
@@ -114,21 +120,21 @@ expect_as operator 'start hello' '^ok [0-9a-f-]+$'
 expect_as operator 'stop hello' '^ok$'
 
 # --- children, as admin (v0's checks)
-expect list $'^ok 2\n.* auto .* running\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped$'
+expect list $'^ok 2\n.* auto .* running package=manifest\n[0-9a-f-]+ hello [^ ]+/hello\\.toml stopped package=manifest$'
 expect 'start hello' '^ok [0-9a-f-]+$'
-expect list $'^ok 2\n.* auto .* running\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running$'
+expect list $'^ok 2\n.* auto .* running package=manifest\n[0-9a-f-]+ hello [^ ]+/hello\\.toml running package=manifest$'
 expect 'start hello' '^err hello is already running'
 expect 'stop hello' '^ok$'
 expect 'stop hello' '^err no running child named hello$'
 expect 'start early' '^ok [0-9a-f-]+$'
-for _ in $(seq 1 20); do ask list | grep -q ' early .* died$' && break; sleep 0.5; done
-expect list $'^ok 3\n.* auto .*\n.* hello .* stopped\n[0-9a-f-]+ early [^ ]+ died$'
+for _ in $(seq 1 20); do ask list | grep -q ' early .* died package=manifest$' && break; sleep 0.5; done
+expect list $'^ok 3\n.* auto .*\n.* hello .* stopped package=manifest\n[0-9a-f-]+ early [^ ]+ died package=manifest$'
 grep -q "root: child early .* died" "$dir/log" || fail "a death isn't logged"
 # one that ends a second after it started: the monitor reports it
 expect 'start late' '^ok [0-9a-f-]+$'
-expect list $'^ok 4\n.*\n.*\n.*\n[0-9a-f-]+ late [^ ]+ running$'
-for _ in $(seq 1 20); do ask list | grep -q ' late .* died$' && break; sleep 0.5; done
-expect list $'^ok 4\n.*\n.*\n.*\n[0-9a-f-]+ late [^ ]+ died$'
+expect list $'^ok 4\n.*\n.*\n.*\n[0-9a-f-]+ late [^ ]+ running package=manifest$'
+for _ in $(seq 1 20); do ask list | grep -q ' late .* died package=manifest$' && break; sleep 0.5; done
+expect list $'^ok 4\n.*\n.*\n.*\n[0-9a-f-]+ late [^ ]+ died package=manifest$'
 grep -q "root: child late (.*) died$" "$dir/log" || fail "a monitored death isn't logged"
 expect 'start ../etc' '^err a name is'
 expect 'start Hello' '^err a name is'
@@ -141,6 +147,52 @@ grep -q "root: start hello .* asked by operator$" "$dir/log" || fail "a start is
 grep -q "root: stop hello .* asked by admin$" "$dir/log" || fail "a stop isn't logged with its key"
 grep -q "root: reader: start hello -> err not allowed$" "$dir/log" || fail "a refused command isn't logged"
 grep -q "root: connection .* authenticated as reader$" "$dir/log" || fail "an auth isn't logged with its key"
+
+# --- deploy (0354): the bytes from the packages directory, hashed by root
+pkgs=$dir/deployer/packages
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+good=$(sha "$child_wasm"); cp "$child_wasm" "$pkgs/$good.wasm"
+bad=$(sha "$root_wasm"); cp "$root_wasm" "$pkgs/$bad.wasm"   # a wasm whose init fails as a child
+liar=$(printf 'x' | sha256sum | cut -d' ' -f1); cp "$child_wasm" "$pkgs/$liar.wasm"   # named for other bytes
+missing=$(printf 'y' | sha256sum | cut -d' ' -f1)
+expect_as deployer "deploy late $good" '^err not allowed$'
+expect_as deployer 'start hello' '^err not allowed$'
+expect_as operator "deploy hello $good" '^err not allowed$'
+# hello was stopped by a stop above: a deploy on a sha leaves it stopped, so start it first
+expect_as deployer "deploy hello $good merge 1234abcd" '^err hello is stopped$'
+expect 'start hello' '^ok [0-9a-f-]+$'
+expect_as deployer "deploy hello $good merge 1234abcd" '^ok [0-9a-f-]+$'
+expect list "hello [^ ]+/hello\\.toml running package=$good"
+grep -q "root: deploy hello $good asked by deployer (merge 1234abcd)$" "$dir/log" || fail "a deploy isn't logged with its key and why"
+first=$(ask list | grep ' hello ' | cut -d' ' -f1)
+expect_as deployer "deploy hello $good again" '^ok [0-9a-f-]+$'
+second=$(ask list | grep ' hello ' | cut -d' ' -f1)
+[ "$first" != "$second" ] || fail "a deploy of a running child didn't restart it"
+grep -q "root: stopped hello ($first) for the deploy" "$dir/log" || fail "the replaced child's stop isn't logged"
+echo "ok: a deploy of a running child stops it and starts a new one"
+expect_as deployer "deploy hello $missing" '^err no package '
+expect_as deployer "deploy hello $liar" "^err the package's sha256 is $good, not $liar$"
+expect_as deployer 'deploy hello ../../etc/passwd' '^err the package is 64 lowercase hex'
+expect_as deployer 'deploy hello' '^err usage: deploy NAME'
+expect list "hello [^ ]+ running package=$good"   # the refusals left it running
+expect_as deployer 'deploy hello manifest rollback: test' '^ok [0-9a-f-]+$'
+expect list "hello [^ ]+ running package=manifest"
+expect "deploy notcp $good" '^err the manifest must say where it may listen'
+expect_as deployer "deploy hello $bad" '^err '
+expect list "hello [^ ]+ stopped package=manifest"   # a failed spawn leaves it stopped
+grep -q "root: start hello failed: " "$dir/log" || fail "a failed deploy spawn isn't logged"
+echo "ok: a deploy whose spawn fails leaves the child stopped"
+expect_as deployer "deploy hello $good" '^ok [0-9a-f-]+$'
+# its size is checked before its bytes are read: a file over 16 MiB never lands in root's memory
+big=$(printf 'big' | sha256sum | cut -d' ' -f1); truncate -s 17M "$pkgs/$big.wasm"
+expect_as deployer "deploy hello $big" '^err the package is over 16777216 bytes$'
+expect list "hello [^ ]+ running package=$good"
+# a child a person stopped stays stopped: deploy on a sha refuses, manifest (the host's pin) may start it
+expect 'stop hello' '^ok$'
+expect_as deployer "deploy hello $good" '^err hello is stopped$'
+expect list "hello [^ ]+ stopped package=$good"
+expect_as deployer 'deploy hello manifest' '^ok [0-9a-f-]+$'
+expect_as deployer "deploy hello $good" '^ok [0-9a-f-]+$'
 
 # --- the way in
 got=$(askas admin --pin 0000000000000000000000000000000000000000000000000000000000000000 -- status)
@@ -189,4 +241,17 @@ got=$(askas admin -- status)
 [ "$got" = "err limited" ] || fail "after 5 failed auths a good key got '$got', wanted err limited"
 echo "ok: 5 failed auths -> err limited"
 grep -q "root: connection .* refused: limited" "$dir/log" || fail "a limited connection isn't logged"
+
+# --- deploy:* in an allowlist: root doesn't start (a second root, on the next port)
+port2=$((port + 1))
+sed -e "s|$dir/allowlist|$dir/allowlist2|" -e "s|127.0.0.1:$port|127.0.0.1:$port2|g" -e "s|^autostart=.*|autostart=|" \
+  "$dir/root.toml" > "$dir/root2.toml"
+{ cat "$dir/allowlist"; echo "wild $(cat "$dir/stranger.pub") deploy:*"; } > "$dir/allowlist2"
+"$theater" spawn "$dir/root2.toml" > "$dir/log2" 2>&1 &
+pid2=$!
+for _ in $(seq 1 40); do grep -q "root: not starting" "$dir/log2" && break; sleep 0.5; done
+kill "$pid2" 2>/dev/null || true
+grep -q "root: not starting: allowlist line [0-9]*: deploy takes one child per right" "$dir/log2" \
+  || { cat "$dir/log2"; fail "an allowlist with deploy:* didn't stop root"; }
+echo "ok: deploy:* in the allowlist -> root doesn't start"
 echo "root: all checks passed"
