@@ -153,6 +153,7 @@ pack_types! {
         theater:simple/runtime {
             spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>) -> result<string, runtime-error>,
             stop-actor: func(id: string) -> result<_, runtime-error>,
+            get-actor-grants: func(id: string) -> result<string, runtime-error>,
         }
         theater:simple/lifecycle {
             monitor: func(subject: string) -> result<_, string>,
@@ -210,6 +211,9 @@ fn runtime_spawn(manifest: String, init_state: Option<Value>, wasm_bytes: Option
 
 #[import(module = "theater:simple/runtime", name = "stop-actor")]
 fn runtime_stop_actor(id: String) -> Value;
+
+#[import(module = "theater:simple/runtime", name = "get-actor-grants")]
+fn runtime_get_actor_grants(id: String) -> Value;
 
 #[import(module = "theater:simple/lifecycle", name = "monitor")]
 fn lifecycle_monitor(subject: String) -> Value;
@@ -830,7 +834,7 @@ fn handle_tick(_name: String) -> Value {
 fn allowed(key: &Key, verb: &str, arg: Option<&str>) -> bool {
     key.rights.iter().any(|r| match (r, verb) {
         (Right::Admin, _) => true,
-        (Right::Read, "status" | "list" | "logs") => true,
+        (Right::Read, "status" | "list" | "logs" | "grants") => true,
         (Right::Start(None), "start") | (Right::Stop(None), "stop") => true,
         (Right::Start(Some(c)), "start") | (Right::Stop(Some(c)), "stop") | (Right::Deploy(c), "deploy") => arg == Some(c.as_str()),
         _ => false,
@@ -845,22 +849,24 @@ fn command(line: &str, key: usize) -> String {
     let name = k.name.clone();
     let answer = match (verb, args.as_slice()) {
         ("status" | "list" | "logs", []) if !allowed(k, verb, None) => String::from("err not allowed"),
+        ("grants", [_]) if !allowed(k, verb, None) => String::from("err not allowed"),
         ("start" | "stop", [child]) if !allowed(k, verb, Some(child)) => String::from("err not allowed"),
         ("deploy", [child, ..]) if !allowed(k, verb, Some(child)) => String::from("err not allowed"),
         ("status", []) => status(),
         ("list", []) => list(),
         ("logs", []) => logs(),
+        ("grants", [child]) => grants(child),
         ("start", [child]) => start(child, &name),
         ("stop", [child]) => stop(child, &name),
         ("deploy", [child, source, why @ ..]) => deploy(child, source, &why.join(" "), &name),
         ("status" | "list" | "logs", _) => String::from("err takes no arguments"),
-        ("start" | "stop", _) => format!("err usage: {} NAME", verb),
+        ("start" | "stop" | "grants", _) => format!("err usage: {} NAME", verb),
         ("deploy", _) => String::from("err usage: deploy NAME SHA256|manifest [WHY...]"),
-        _ => String::from("err unknown command (status, list, logs, start NAME, stop NAME, deploy NAME SHA256|manifest)"),
+        _ => String::from("err unknown command (status, list, logs, grants NAME, start NAME, stop NAME, deploy NAME SHA256|manifest)"),
     };
     let shown = match (verb, args.as_slice()) {
         ("status" | "list" | "logs", _) => String::from(verb),
-        ("start" | "stop", [child]) if valid_name(child) => format!("{} {}", verb, child),
+        ("start" | "stop" | "grants", [child]) if valid_name(child) => format!("{} {}", verb, child),
         ("deploy", [child, source, ..]) if valid_name(child) && valid_source(source) => format!("deploy {} {}", child, source),
         _ => String::from("(a bad command)"),
     };
@@ -966,6 +972,23 @@ fn list() -> String {
         out.push_str(&format!("\n{} {} {} {} package={}", c.id, c.name, c.manifest, c.state, c.package));
     }
     out
+}
+
+/// What a running child runs with, as theater records it (get-actor-grants, theater #295): its
+/// handler types and its effective permissions, one line of JSON. Theater's record, not the
+/// manifest, so a check reads what was granted, not what was asked for (0366).
+fn grants(name: &str) -> String {
+    if !valid_name(name) {
+        return String::from("err a name is [a-z0-9-]{1,32}");
+    }
+    let Some(c) = root().children.iter().find(|c| c.name == name && c.state == "running") else {
+        return format!("err no running child named {}", name);
+    };
+    match res(runtime_get_actor_grants(c.id.clone())) {
+        Ok(Value::String(json)) => format!("ok {}", one_line(&json)),
+        Ok(v) => format!("err get-actor-grants answered {}", describe(&v)),
+        Err(e) => format!("err {}", one_line(&e)),
+    }
 }
 
 /// A child's or key's name: [a-z0-9-]{1,32}, so it can't name a path, `..` or a dot-file (lux).

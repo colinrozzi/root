@@ -90,6 +90,9 @@ status        ok uptime_s=.. load=1m,5m,15m mem_total_kb=.. mem_available_kb=.. 
 list          ok <n>, then n lines: <id> <name> <manifest> <state> package=<sha256|manifest>
               (state: running, stopped or died; package: the bytes it runs)
 logs          ok <n>, then root's last n log lines (up to 200)
+grants NAME   ok <json>   the running child NAME's handler types and effective permissions, as
+              theater records them (get-actor-grants, theater #295): {"handlers": [...],
+              "permissions": {...}}, each of the ten policies named, null where not granted
 start NAME    ok <id>   runs <manifests>/NAME.toml; NAME is [a-z0-9-]{1,32}
 stop NAME     ok        stops the running child NAME
 deploy NAME SHA256|manifest [WHY...]
@@ -107,7 +110,7 @@ colin      <64 hex>                                            admin
 deploy     <64 hex>                                            read
 ```
 
-Rights: `read` (status, list, logs), `start:NAME` or `start:*`, `stop:NAME`
+Rights: `read` (status, list, logs, grants), `start:NAME` or `start:*`, `stop:NAME`
 or `stop:*`, `deploy:NAME` (one child each; an allowlist with `deploy:*` stops
 root from starting), `admin` (everything). Anything not granted is refused.
 

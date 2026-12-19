@@ -9,7 +9,7 @@
 # - trust by CA (0325): the client verifies by --ca and the server's name, a
 #   wrong name or another CA is refused, the built-in public roots refuse a
 #   private CA, and with a pin and a CA either one passes;
-# - rights: read can status, list and logs but not start; start:hello and
+# - rights: read can status, list, logs and grants but not start; start:hello and
 #   stop:hello can do just that; deploy:hello only deploy hello; admin can do everything;
 # - deploy (0354): a child restarted on bytes from the packages directory, which
 #   root hashes and spawns itself, or on its manifest's package; a missing file,
@@ -73,6 +73,8 @@ child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runt
   } > "$dir/manifests/$1.toml"
 }
 child auto stay
+# auto denies podman (theater #294): gone from its running set, which `grants` reads back
+printf '\n[[handler]]\ntype = "podman"\ndeny = true\n' >> "$dir/manifests/auto.toml"
 child hello stay
 child early exit
 child late later
@@ -114,6 +116,16 @@ expect_as reader status '^ok uptime_s='
 expect_as reader list $'^ok 1\n[0-9a-f-]+ auto [^ ]+/auto\\.toml running package=manifest$'
 expect_as reader logs $'^ok [0-9]+\n.*root: listening'
 expect_as reader 'start hello' '^err not allowed$'
+# grants (0366): what theater records for a running child, its handlers and its effective policies
+expect_as reader 'grants auto' '^ok \{"handlers":\[[^]]*"tcp"[^]]*\],"permissions":\{.*"file_system":null.*\}\}$'
+got=$(askas reader -- grants auto)
+grep -q '"podman"' <<<"$got" && fail "grants auto lists the denied podman: $got"
+grep -q '"runtime":null' <<<"$got" || fail "grants auto: runtime isn't null: $got"
+grep -q '"timer"' <<<"$got" || fail "grants auto: no timer: $got"
+expect_as reader 'grants hello' '^err no running child named hello$'
+expect_as reader 'grants ../x' '^err a name is'
+expect_as reader 'grants' '^err usage: grants NAME$'
+expect_as operator 'grants auto' '^err not allowed$'
 expect_as operator status '^err not allowed$'
 expect_as operator 'start late' '^err not allowed$'
 expect_as operator 'start hello' '^ok [0-9a-f-]+$'
