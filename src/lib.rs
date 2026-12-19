@@ -42,6 +42,10 @@
 //! address, after which it answers `err limited` and closes. Every connection,
 //! its key's name, and each command and its outcome are logged.
 //!
+//! With `node=` and `runner=` in its initial_state it is also the runner
+//! (src/runner.rs, 0364): it runs the node's apps from the run events the node
+//! judged, packages fetched as blobs from the node's door.
+//!
 //! Its own manifest grants exactly what this needs: the runtime `children`
 //! capability (spawn, and stop only what it spawned), the filesystem read-only
 //! on /proc, the manifest directory, the allowlist and its certificate (not its
@@ -60,6 +64,8 @@ use core::cell::UnsafeCell;
 use ed25519_dalek::{Signature, VerifyingKey};
 use packr_guest::{export, import, pack_types, Value, ValueType};
 use sha2::{Digest, Sha256};
+
+mod runner;
 
 packr_guest::setup_guest!();
 
@@ -142,10 +148,16 @@ pack_types! {
             peer-address: func(connection-id: string) -> result<string, string>,
             send: func(connection-id: string, data: list<u8>) -> result<u64, string>,
             close: func(connection-id: string) -> result<_, string>,
+            connect: func(address: string) -> result<string, string>,
+            receive: func(connection-id: string, max-bytes: u32) -> result<list<u8>, string>,
+            set-read-timeout: func(timeout-ms: u64) -> result<_, string>,
         }
         theater:simple/filesystem {
             read-file: func(path: string) -> result<list<u8>, filesystem-error>,
             metadata: func(path: string) -> result<file-metadata, filesystem-error>,
+            write-file: func(path: string, content: list<u8>) -> result<_, filesystem-error>,
+            delete-file: func(path: string) -> result<_, filesystem-error>,
+            create-dir: func(path: string) -> result<_, filesystem-error>,
         }
         theater:simple/process {
             run: func(spec: spawn-spec, input: list<u8>, timeout-ms: option<u64>) -> result<run-output, string>,
@@ -195,6 +207,26 @@ fn tcp_send(connection_id: String, data: Vec<u8>) -> Value;
 
 #[import(module = "theater:simple/tcp", name = "close")]
 fn tcp_close(connection_id: String) -> Value;
+
+// The runner's (0364): the node's door, a plain connection on loopback, read passively.
+#[import(module = "theater:simple/tcp", name = "connect")]
+fn tcp_connect(address: String) -> Value;
+
+#[import(module = "theater:simple/tcp", name = "receive")]
+fn tcp_receive(connection_id: String, max_bytes: u32) -> Value;
+
+#[import(module = "theater:simple/tcp", name = "set-read-timeout")]
+fn tcp_set_read_timeout(timeout_ms: u64) -> Value;
+
+// The runner's state directory (0364); nothing else is written.
+#[import(module = "theater:simple/filesystem", name = "write-file")]
+fn fs_write_file(path: String, content: Vec<u8>) -> Value;
+
+#[import(module = "theater:simple/filesystem", name = "delete-file")]
+fn fs_delete_file(path: String) -> Value;
+
+#[import(module = "theater:simple/filesystem", name = "create-dir")]
+fn fs_create_dir(path: String) -> Value;
 
 #[import(module = "theater:simple/filesystem", name = "read-file")]
 fn fs_read_file(path: String) -> Value;
@@ -246,6 +278,12 @@ struct Settings {
     /// Where `deploy NAME SHA256` reads `<SHA256>.wasm` (the deployer's
     /// directory, 0354). Empty: `deploy` takes only `manifest`.
     packages: String,
+    /// The runner (0364, src/runner.rs): the node's door (`node=`) and its
+    /// state directory (`runner=`). Both set turn it on; neither, it's off.
+    node: String,
+    runner_dir: String,
+    settle_ms: u64,
+    runner_poll_ms: u64,
 }
 
 const MAX_CONNS: usize = 16;
@@ -331,6 +369,8 @@ struct Root {
     /// Failed `auth`s by source address: (address, window start, count).
     fails: Vec<(String, u64, u32)>,
     logs: Vec<String>,
+    /// The runner, when initial_state turns it on (0364).
+    runner: Option<runner::Runner>,
 }
 
 /// The actor's state. A module is single-threaded and an export runs to the
@@ -497,6 +537,10 @@ fn start_up(config: Value) -> Result<(), String> {
         idle_timeout_ms: 300_000,
         autostart: Vec::new(),
         packages: String::new(),
+        node: String::new(),
+        runner_dir: String::new(),
+        settle_ms: 300_000,
+        runner_poll_ms: 5_000,
     };
     if let Value::String(text) = &config {
         for line in text.lines() {
@@ -509,6 +553,10 @@ fn start_up(config: Value) -> Result<(), String> {
                 "allowlist" => s.allowlist = v,
                 "cert" => s.cert = v,
                 "packages" => s.packages = v.trim_end_matches('/').to_string(),
+                "node" => s.node = v,
+                "runner" => s.runner_dir = v.trim_end_matches('/').to_string(),
+                "settle_s" => s.settle_ms = v.parse::<u64>().map_err(|_| String::from("settle_s isn't a number"))? * 1000,
+                "runner_poll_ms" => s.runner_poll_ms = v.parse().map_err(|_| String::from("runner_poll_ms isn't a number"))?,
                 "autostart" => {
                     for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                         if !valid_name(name) {
@@ -528,6 +576,9 @@ fn start_up(config: Value) -> Result<(), String> {
             return Err(format!("initial_state must set {} (it's {:?})", k, v));
         }
     }
+    if s.node.is_empty() != s.runner_dir.is_empty() {
+        return Err(String::from("the runner takes both node= and runner= (or neither)"));
+    }
     let keys = parse_allowlist(&read_file(&s.allowlist).map_err(|e| format!("allowlist {}: {}", s.allowlist, e))?)?;
     let cert_sha256 = cert_sha256(&read_file(&s.cert).map_err(|e| format!("cert {}: {}", s.cert, e))?)?;
     unsafe {
@@ -539,12 +590,25 @@ fn start_up(config: Value) -> Result<(), String> {
             conns: Vec::new(),
             fails: Vec::new(),
             logs: Vec::new(),
+            runner: None,
         });
     }
     let r = root();
     res(tcp_listen(r.settings.listen.clone())).map_err(|e| format!("listen on {}: {}", r.settings.listen, e))?;
     res(timer_set_interval(String::from("sweep"), TICK_MS)).map_err(|e| format!("timer: {}", e))?;
     autostart();
+    if !r.settings.node.is_empty() {
+        let settings = runner::RunnerSettings {
+            node: r.settings.node.clone(),
+            dir: r.settings.runner_dir.clone(),
+            settle_ms: r.settings.settle_ms,
+            poll_ms: r.settings.runner_poll_ms,
+        };
+        r.runner = Some(runner::start(settings)?);
+        // Passive reads are the runner's alone (root's own connections are active).
+        res(tcp_set_read_timeout(runner::READ_TIMEOUT_MS)).map_err(|e| format!("read timeout: {}", e))?;
+        res(timer_set_interval(String::from("runner"), r.settings.runner_poll_ms)).map_err(|e| format!("timer: {}", e))?;
+    }
     let names: Vec<&str> = r.keys.iter().map(|k| k.name.as_str()).collect();
     log(format!(
         "root: listening on {} (TLS) as host {}, cert sha256 {}, keys: {}; manifests from {}",
@@ -807,7 +871,11 @@ fn limited(addr: &str, now: u64) -> bool {
 /// Each second: close connections past their auth deadline or idle too long,
 /// and forget failure windows that have passed (so the capped list empties).
 #[export(name = "theater:simple/timer.handle-tick")]
-fn handle_tick(_name: String) -> Value {
+fn handle_tick(name: String) -> Value {
+    if name == "runner" {
+        runner::tick();
+        return ok_unit();
+    }
     let now = timer_now();
     let r = root();
     let mut i = 0;
@@ -1236,11 +1304,16 @@ fn handle_actor_event(subject: String, event_type: String, _data: Vec<u8>) -> Va
     if event_type != "terminated" {
         return ok_unit();
     }
+    let mut died = false;
     if let Some(c) = root().children.iter_mut().find(|c| c.id == subject) {
         if c.state == "running" {
             c.state = "died";
+            died = true;
             log(format!("root: child {} ({}) died", c.name, c.id));
         }
+    }
+    if died {
+        runner::ended(&subject);
     }
     prune();
     ok_unit()

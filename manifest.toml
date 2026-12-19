@@ -22,7 +22,7 @@
 # releases there), a connect to its own way in on 127.0.0.1:7900, the
 # deployer's key `deployer-root`, and read-write /var/lib/host/deployer.
 name = "root"
-version = "0.6.0"
+version = "0.7.0"
 package = "@ROOT_WASM@"
 # One key=value per line. listen: its one listener (TLS); host: its name, as
 # clients sign it; manifests: where `start NAME` finds <NAME>.toml; allowlist:
@@ -77,9 +77,14 @@ cert = "/var/lib/host/tls/cert.pem"
 key = "/var/lib/host/tls/key.pem"
 auto_handshake = true
 
+# Root's own connects (0364: only the runner's, to the node's door on
+# loopback) are plain: auto_handshake off applies to root's connects alone.
+# A child that connects with TLS says so in its own client_tls (the peer's
+# connect to server3's gate, verified by its CA), which defaults to on.
 [handler.client_tls]
 enabled = true
 skip_verify = false
+auto_handshake = false
 
 # Read-only, and only /proc (uptime, loadavg, meminfo), the children's
 # manifests (checked before it starts one), the allowlist and the certificate,
@@ -105,8 +110,8 @@ type = "restrict"
 read = true
 write = true
 execute = false
-allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private", "/var/lib/host/deployer"]
-write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private", "/var/lib/host/deployer"]
+allowed_paths = ["/proc", "/etc/host/manifests", "/etc/host/root/allowlist", "/var/lib/host/tls/cert.pem", "/nix/store", "/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private", "/var/lib/host/deployer", "/var/lib/host/runner"]
+write_paths = ["/var/lib/host/field-node", "/var/lib/host/field-peer", "/var/lib/host/field-gate/gate", "/var/lib/host/login", "/var/lib/host/viewer-public", "/var/lib/host/viewer-private", "/var/lib/host/deployer", "/var/lib/host/runner"]
 
 # Disk usage: /proc has no statvfs, so `df` is its one program (the node's
 # store runs it too).

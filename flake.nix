@@ -67,7 +67,7 @@
       # the actor under plain `theater spawn` (the pinned theater), driven by the client over TLS:
       # the way in (keys, pins, refusals, deadlines, the limit), rights, the children; no VM, quick
       checks.${system}.default = pkgs.runCommand "root-test"
-        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep openssl wasm-tools ]; } ''
+        { nativeBuildInputs = with pkgs; [ bash coreutils gnused gnugrep openssl wasm-tools python3 ]; } ''
         export HOME=$TMPDIR
         # root holds a message-server block only for its children to narrow (0307, lux): it exports
         # no message handler, so nothing sent to it can change it
@@ -77,6 +77,11 @@
         echo "ok: root exports no message handler"
         bash ${./test.sh} ${theater.packages.${system}.theater}/bin/theater ${root}/root.wasm \
           ${testChild}/child.wasm ${client}/bin/root 7900 ${./manifest.toml}
+        # the runner (0364): runs from a fake node door, deploys, rollbacks, no downgrade, restore
+        cp ${./test-door.py} test-door.py
+        cp ${./test-runner.sh} test-runner.sh
+        bash test-runner.sh ${theater.packages.${system}.theater}/bin/theater ${root}/root.wasm \
+          ${testChild}/child.wasm ${client}/bin/root 7910 ${./manifest.toml}
         touch $out
       '';
     };
