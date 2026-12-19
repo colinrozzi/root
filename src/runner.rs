@@ -4,47 +4,68 @@
 //! blessings) and serves on its loopback door:
 //!
 //! ```text
-//! runs                 app <name> <sha256> <run-id> <manifest-id> <parts|->   an app to run
-//!                      stopped <name> <sha256> <stop-id> <manifest-id> <parts|->
-//!                      ignored <id> <why>
-//! run-manifest NAME    <manifest-id>\n<manifest>   the app's grants now
-//! blob SHA256          the blob's bytes
+//! runs          app <name> <sha256> <run-id> <grants-id> <parts|->   an app to run
+//!               stopped <name> <sha256> <stop-id> <grants-id> <parts|->
+//!               ignored <id> <why>
+//! get ID        sig <hex>\n<the event's canonical text>
+//! blob SHA256   the blob's bytes
 //! ```
 //!
 //! Each reply is `ok <len>\n<payload>` or `err <len>\n<why>`. Root asks on a
-//! timer (`runner_poll_ms`), one plain connection a round, on loopback only.
+//! timer (`runner_poll_ms`), one plain connection a request, on loopback only.
 //!
-//! What it does with them:
-//! - **A run it hasn't acted on** (a new line): it fetches the package from
-//!   the node, the blob `<sha256>` or its `parts` in order, checks each part
-//!   and the whole against their sha256s, keeps it in `<runner>/packages`,
-//!   checks the manifest as `start` does (`explicit`), stops the app if it runs
-//!   and spawns the manifest's text on the bytes it checked. A child gets only
-//!   what root holds: Theater narrows every child from its spawner's set, and a
-//!   manifest asking more fails to spawn, which counts as a death.
+//! **What it takes from the node, and what it doesn't** (lux 467020d8). The
+//! node judges who may run what; root doesn't check signatures or blessings
+//! yet. But it reads the run event and the grants event itself (`get`), hashes
+//! each event's text against its id, and checks its scope (`node/*/run`), kind,
+//! app, sha256 and parts, so the node can't invent a run line or swap grants.
+//! And it never spawns a manifest from the field: an admin's run carries a
+//! grant list, and root writes the app's manifest itself from a fixed template
+//! within its host's bound, so a bad node or a bug in the judge can run bad
+//! code only inside a box the host reviewed:
+//!
+//! ```text
+//! init <text>        a line of initial_state (printable ASCII, no " or \, at most 256; up to 64)
+//! listen <addr>      in the host's runner_listen
+//! connect <addr>     in the host's runner_connect
+//! key <name>         in the host's runner_keys
+//! files              read-write <runner>/apps/<name>, and nothing else
+//! connections <n>    max_connections, 1 to 256
+//! ```
+//!
+//! Anything else is refused. The template states every handler type and
+//! policy (viewer-private's shape: a type left out is inherited from root):
+//! no runtime, no process, no http-client, no TLS, no messages in.
+//!
+//! What it does with a run:
+//! - **A run it hasn't acted on** (a new line): it checks the run event, fetches
+//!   the package from the node, the blob `<sha256>` or its `parts` in order,
+//!   checks each part and the whole against their sha256s, keeps it in
+//!   `<runner>/packages`, reads and checks the grants and writes the manifest,
+//!   stops the app if it runs and spawns that text on the bytes it checked.
 //! - **Rollback only on death** (as the deployer, colin 113ef86e): a spawn
 //!   that fails, or an exit within `settle_s`, puts the last good build and its
-//!   manifest back, and the failed sha256 (or, for a grants change that died
-//!   on the same build, the manifest's id) is marked off for that app. With no
-//!   good build yet the app is left stopped; a rollback that fails holds the
-//!   app (nothing more is tried) until root restarts.
+//!   grants back, and the failed sha256 (or, for a grants change that died on
+//!   the same build, the grants' id) is marked off for that app. With no good
+//!   build yet the app is left stopped; a rollback that fails holds the app
+//!   (nothing more is tried) until root restarts.
 //! - **No downgrade:** every build it replaced with a newer one that settled,
 //!   and every bad one, is off for that app, and a run naming one is refused,
 //!   so a run can only take an app to a build it has never run or to the one
 //!   it runs. The way back is its own rollback.
 //! - **A stop** (`app.stop`) stops it. A person's `stop NAME` on root's way in
-//!   stops it too, until the node's next run for it; to keep it stopped, stop
-//!   it in the field.
+//!   holds until a person's `start NAME` there (lux): the runner leaves the app
+//!   alone meanwhile, whatever the node says.
 //! - A name that has a host manifest (`<manifests>/<NAME>.toml`) is the host's,
 //!   never the runner's: its runs are refused.
 //!
 //! State (`<runner>/state`, rewritten whole after each change): `good <name>
-//! <sha256> <manifest-id>`, `off <name> <sha256|manifest-id>`. The good
-//! build's bytes are in `<runner>/packages/<sha256>.wasm` and its manifest in
-//! `<runner>/manifests/<manifest-id>.toml`, so a rollback needs nothing from
-//! the node. At root's start every app is gone (Theater ends them with it),
-//! and the first round starts them again: the good build at once, a newer run
-//! as a new deploy.
+//! <sha256> <grants-id>`, `off <name> <sha256|grants-id>`. The good build's
+//! bytes are in `<runner>/packages/<sha256>.wasm` and its grant list in
+//! `<runner>/grants/<grants-id>`, from which the manifest is written again
+//! (within the bound root has now), so a rollback needs nothing from the node.
+//! At root's start every app is gone (Theater ends them with it), and the first
+//! round starts them again: the good build at once, a newer run as a new deploy.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -72,6 +93,10 @@ pub struct RunnerSettings {
     pub dir: String,
     pub settle_ms: u64,
     pub poll_ms: u64,
+    /// The host's bound (lux 467020d8): what an app's grants may name, each empty by default.
+    pub listen: Vec<String>,
+    pub connect: Vec<String>,
+    pub keys: Vec<String>,
 }
 
 /// One line of `runs`: what the node says an app should run now.
@@ -104,6 +129,8 @@ pub struct App {
     seen: Option<Want>,
     pending: Option<Pending>,
     held: bool,
+    /// Stopped by a person's `stop NAME` here: left alone until their `start NAME`.
+    person_stopped: bool,
 }
 
 pub struct Runner {
@@ -135,7 +162,7 @@ fn say_once(r: &mut Runner, line: String) {
 /// At root's start: the state directory and the state file. A state file that
 /// doesn't parse stops root, as a bad allowlist does: it says what is off.
 pub fn start(settings: RunnerSettings) -> Result<Runner, String> {
-    for d in ["", "/packages", "/manifests"] {
+    for d in ["", "/packages", "/grants", "/apps"] {
         let _ = fs_create_dir(rel(&format!("{}{}", settings.dir, d)));
     }
     let mut apps: Vec<App> = Vec::new();
@@ -149,7 +176,7 @@ pub fn start(settings: RunnerSettings) -> Result<Runner, String> {
             match apps.iter().position(|a| a.name == name) {
                 Some(i) => i,
                 None => {
-                    apps.push(App { name: name.to_string(), good: None, off: Vec::new(), seen: None, pending: None, held: false });
+                    apps.push(App { name: name.to_string(), good: None, off: Vec::new(), seen: None, pending: None, held: false, person_stopped: false });
                     apps.len() - 1
                 }
             }
@@ -243,7 +270,7 @@ fn act(r: &mut Runner, want: Want) {
     let i = match r.apps.iter().position(|a| a.name == want.name) {
         Some(i) => i,
         None => {
-            r.apps.push(App { name: want.name.clone(), good: None, off: Vec::new(), seen: None, pending: None, held: false });
+            r.apps.push(App { name: want.name.clone(), good: None, off: Vec::new(), seen: None, pending: None, held: false, person_stopped: false });
             r.apps.len() - 1
         }
     };
@@ -254,6 +281,14 @@ fn act(r: &mut Runner, want: Want) {
     if host_manifest(&name) {
         say_once(r, format!("root: runner: {} is the host's (it has a manifest in {}): its runs are refused", name, root().settings.manifests));
         r.apps[i].seen = Some(want);
+        return;
+    }
+    if r.apps[i].person_stopped {
+        say_once(r, format!("root: runner: {} was stopped by a person: run {} waits for their start {}", name, want.run_id, name));
+        return;
+    }
+    if let Err(e) = check_run(&r.settings.node, &want) {
+        say_once(r, format!("root: runner: run {} refused: {}", want.run_id, e));
         return;
     }
     if r.apps[i].held {
@@ -319,7 +354,7 @@ fn act(r: &mut Runner, want: Want) {
             return;
         }
     };
-    let text = match manifest(&r.settings, &name, &want.manifest_id) {
+    let text = match fetch_grants(&r.settings, &name, &want.manifest_id, &want.sha) {
         Ok(t) => t,
         Err(e) => {
             say_once(r, format!("root: runner: {} {} refused: {}", name, want.sha, e));
@@ -357,7 +392,7 @@ fn settle(r: &mut Runner, i: usize) {
             let _ = fs_delete_file(rel(&package_path(&r.settings.dir, &old_sha)));
         }
         if old_mid != p.manifest_id {
-            let _ = fs_delete_file(rel(&manifest_path(&r.settings.dir, &old_mid)));
+            let _ = fs_delete_file(rel(&grants_path(&r.settings.dir, &old_mid)));
         }
     }
     log(format!("root: runner: {} {} is good (it ran {} s)", app.name, p.sha, r.settings.settle_ms / 1000));
@@ -396,8 +431,7 @@ fn rollback(r: &mut Runner, i: usize, why: &str) {
 fn restore(r: &mut Runner, i: usize, sha: &str, mid: &str, why: &str) {
     let name = r.apps[i].name.clone();
     let result = local_package(&r.settings.dir, sha).and_then(|wasm| {
-        let text = read_text(&manifest_path(&r.settings.dir, mid))?;
-        explicit(&text)?;
+        let text = manifest_for(&r.settings, &name, sha, &read_text(&grants_path(&r.settings.dir, mid))?)?;
         log(format!("root: runner: start {} {} under manifest {} ({})", name, sha, mid, why));
         spawn(&name, text, wasm, sha, mid)
     });
@@ -414,6 +448,30 @@ pub fn ended(child_id: &str) {
     let Some(i) = r.apps.iter().position(|a| a.pending.as_ref().map(|p| p.child_id == child_id).unwrap_or(false)) else { return };
     let ms = timer_now().saturating_sub(r.apps[i].pending.as_ref().map(|p| p.since).unwrap_or(0));
     rollback(r, i, &format!("died {} s after its start", ms / 1000));
+}
+
+/// A person's `stop NAME` here stopped a runner app: the runner leaves it
+/// alone until their `start NAME` (lux 467020d8).
+pub fn person_stopped(name: &str) {
+    if let Some(a) = runner().and_then(|r| r.apps.iter_mut().find(|a| a.name == name)) {
+        a.person_stopped = true;
+        a.pending = None;
+    }
+}
+
+/// A person's `start NAME` for a runner app (one with no host manifest): the
+/// runner runs it again on its next round, as the node says. None when NAME
+/// isn't the runner's, so `start` goes on as for a host child.
+pub fn person_start(name: &str, by: &str) -> Option<String> {
+    let r = runner()?;
+    if host_manifest(name) {
+        return None;
+    }
+    let a = r.apps.iter_mut().find(|a| a.name == name)?;
+    a.person_stopped = false;
+    a.seen = None;
+    log(format!("root: runner: start {} asked by {}: it runs on the next round, as the node says", name, by));
+    Some(String::from("ok runner"))
 }
 
 // ── children ─────────────────────────────────────────────────────────────────
@@ -508,18 +566,156 @@ fn local_package(dir: &str, sha: &str) -> Result<Vec<u8>, String> {
     Ok(wasm)
 }
 
-/// The app's manifest from the node, if it is still the one `runs` named
-/// (else the next round sees the newer run), checked as `start` checks, and kept.
-fn manifest(s: &RunnerSettings, name: &str, mid: &str) -> Result<String, String> {
-    let b = ask(&s.node, &format!("run-manifest {}", name))?;
-    let t = String::from_utf8(b).map_err(|_| String::from("the manifest isn't UTF-8"))?;
-    let (id, text) = t.split_once('\n').unwrap_or((t.as_str(), ""));
-    if id != mid {
-        return Err(format!("the node's manifest is {} now, not {}", id, mid));
+/// The grants event: read by id, checked (`event`, an `app.run` for NAME), its
+/// grant list made into a manifest within the host's bound, and the list kept.
+fn fetch_grants(s: &RunnerSettings, name: &str, gid: &str, sha: &str) -> Result<String, String> {
+    let (kind, body) = event(&s.node, gid)?;
+    if kind != "app.run" || hdr(&body, "app") != name {
+        return Err(format!("the grants event {} isn't an app.run for {}", gid, name));
     }
-    explicit(text)?;
-    res(fs_write_file(rel(&manifest_path(&s.dir, mid)), text.as_bytes().to_vec())).map_err(|e| format!("keeping the manifest: {}", one_line(&e)))?;
-    Ok(text.to_string())
+    let grants = body.split_once("\n\n").map(|(_, g)| g).unwrap_or("");
+    if grants.is_empty() {
+        return Err(format!("the grants event {} gives no grants", gid));
+    }
+    let text = manifest_for(s, name, sha, grants)?;
+    res(fs_write_file(rel(&grants_path(&s.dir, gid)), grants.as_bytes().to_vec())).map_err(|e| format!("keeping the grants: {}", one_line(&e)))?;
+    Ok(text)
+}
+
+/// The run (or stop) event behind a `runs` line, read by id and checked against
+/// the line: so the node can't run what no event in its store asks for.
+fn check_run(node: &str, w: &Want) -> Result<(), String> {
+    let (kind, body) = event(node, &w.run_id)?;
+    let want_kind = if w.stopped { "app.stop" } else { "app.run" };
+    if kind != want_kind || hdr(&body, "app") != w.name {
+        return Err(format!("the event isn't an {} for {}", want_kind, w.name));
+    }
+    if !w.stopped {
+        let parts: Vec<String> = hdr(&body, "parts").split_whitespace().map(String::from).collect();
+        if hdr(&body, "sha256") != w.sha || parts != w.parts {
+            return Err(String::from("the event names another package"));
+        }
+    }
+    Ok(())
+}
+
+/// An event from the node by id: its canonical text (after `get`'s `sig` line)
+/// must hash to the id, and its scope be `node/<name>/run` -> (kind, body).
+fn event(node: &str, id: &str) -> Result<(String, String), String> {
+    let reply = ask(node, &format!("get {}", id)).map_err(|e| format!("get {}: {}", id, one_line(&e)))?;
+    let nl = reply.iter().position(|b| *b == b'\n').ok_or_else(|| format!("get {}: no sig line", id))?;
+    let text = &reply[nl + 1..];
+    if hex(&Sha256::digest(text)) != id {
+        return Err(format!("the event the node gave for {} hashes to another id", id));
+    }
+    let text = core::str::from_utf8(text).map_err(|_| format!("the event {} isn't UTF-8", id))?;
+    let (mut scope, mut kind) = ("", "");
+    let mut rest = text;
+    loop {
+        let (line, after) = rest.split_once('\n').ok_or_else(|| format!("the event {} has no body", id))?;
+        rest = after;
+        if let Some(n) = line.strip_prefix("body ") {
+            if n.parse::<usize>().ok() != Some(rest.len()) {
+                return Err(format!("the event {}'s body isn't its length", id));
+            }
+            break;
+        }
+        match line.split_once(' ') {
+            Some(("scope", v)) => scope = v,
+            Some(("kind", v)) => kind = v,
+            _ => {}
+        }
+    }
+    let segs: Vec<&str> = scope.split('/').collect();
+    if segs.len() != 3 || segs[0] != "node" || segs[2] != "run" {
+        return Err(format!("the event {} is in {}, not node/<name>/run", id, scope));
+    }
+    Ok((kind.to_string(), rest.to_string()))
+}
+
+/// A body's header: the first `<name> <value>` line before the first empty line, or "".
+fn hdr<'a>(body: &'a str, name: &str) -> &'a str {
+    for line in body.split("\n") {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix(name).and_then(|v| v.strip_prefix(' ')) {
+            return v;
+        }
+    }
+    ""
+}
+
+const MAX_INIT_LINES: usize = 64;
+const MAX_INIT_LINE: usize = 256;
+const MAX_CONNECTIONS: u32 = 256;
+
+/// A grant list -> the app's manifest, written here from a fixed template
+/// (viewer-private's: every handler type and policy stated, since a type left
+/// out is inherited from root), or why not. Each listen, connect and key must
+/// be in the host's bound; files is the app's own directory only.
+fn manifest_for(s: &RunnerSettings, name: &str, sha: &str, grants: &str) -> Result<String, String> {
+    let (mut init, mut listen, mut connect, mut keys) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut files, mut conns) = (false, None);
+    for line in grants.lines() {
+        let (word, arg) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "" if arg.is_empty() => {}
+            "init" => {
+                if arg.len() > MAX_INIT_LINE || !arg.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\') {
+                    return Err(format!("an init line isn't printable ASCII without \" or \\, at most {}", MAX_INIT_LINE));
+                }
+                if init.len() == MAX_INIT_LINES {
+                    return Err(format!("more than {} init lines", MAX_INIT_LINES));
+                }
+                init.push(arg);
+            }
+            "listen" if s.listen.iter().any(|a| a == arg) => listen.push(arg),
+            "connect" if s.connect.iter().any(|a| a == arg) => connect.push(arg),
+            "key" if s.keys.iter().any(|k| k == arg) => keys.push(arg),
+            "listen" | "connect" | "key" => return Err(format!("{} {} is outside the host's bound (runner_{})", word, one_line(arg), if word == "key" { "keys" } else { word })),
+            "files" if arg.is_empty() => files = true,
+            "connections" => match arg.parse::<u32>() {
+                Ok(n) if (1..=MAX_CONNECTIONS).contains(&n) => conns = Some(n),
+                _ => return Err(format!("connections is 1 to {}", MAX_CONNECTIONS)),
+            },
+            _ => return Err(format!("a grant the runner doesn't take: {}", one_line(line))),
+        }
+    }
+    let list = |xs: &[&str]| xs.iter().map(|x| format!("\"{}\"", x)).collect::<Vec<_>>().join(", ");
+    let dir = format!("{}/apps/{}", s.dir, name);
+    let mut m = format!(
+        "# written by root's runner from the grants of a run event (0364)\nname = \"{}\"\nversion = \"0.0.0\"\npackage = \"{}\"\ninitial_state = \"{}\"\n\n",
+        name,
+        package_path(&s.dir, sha),
+        init.join("\\n")
+    );
+    m.push_str("[[handler]]\ntype = \"self\"\n\n[[handler]]\ntype = \"timer\"\n\n");
+    m.push_str(&format!("[[handler]]\ntype = \"tcp\"\nallowed_listen = [{}]\nallowed_connect = [{}]\n", list(&listen), list(&connect)));
+    if let Some(n) = conns {
+        m.push_str(&format!("max_connections = {}\n", n));
+    }
+    if files {
+        m.push_str("\n[[handler]]\ntype = \"filesystem\"\npath = \"/\"\n");
+    }
+    m.push_str(&format!("\n[[handler]]\ntype = \"keys\"\nkeys = [{}]\n\n", list(&keys)));
+    m.push_str("[[handler]]\ntype = \"message-server\"\nsenders = []\n\n[[handler]]\ntype = \"lifecycle\"\n\n");
+    m.push_str("[[handler]]\ntype = \"udp\"\nallowed_bind_ports = []\nallowed_peers = []\nallowed_multicast_groups = []\nmax_sockets = 0\n\n");
+    m.push_str("[[handler]]\ntype = \"rpc\"\ncallers = []\n\n");
+    if files {
+        let _ = fs_create_dir(rel(&dir));
+        m.push_str(&format!(
+            "[permission_policy.file_system]\ntype = \"restrict\"\n[permission_policy.file_system.config]\nread = true\nwrite = true\nexecute = false\nallowed_paths = [\"{0}\"]\nwrite_paths = [\"{0}\"]\n\n",
+            dir
+        ));
+    } else {
+        m.push_str("[permission_policy.file_system]\ntype = \"disallow\"\n\n");
+    }
+    for p in ["store", "http_client", "http_framework", "environment", "random", "process", "message_server", "runtime"] {
+        m.push_str(&format!("[permission_policy.{}]\ntype = \"disallow\"\n\n", p));
+    }
+    explicit(&m)?;
+    Ok(m)
 }
 
 fn read_text(path: &str) -> Result<String, String> {
@@ -548,8 +744,8 @@ fn state_path(dir: &str) -> String {
 fn package_path(dir: &str, sha: &str) -> String {
     format!("{}/packages/{}.wasm", dir, sha)
 }
-fn manifest_path(dir: &str, mid: &str) -> String {
-    format!("{}/manifests/{}.toml", dir, mid)
+fn grants_path(dir: &str, gid: &str) -> String {
+    format!("{}/grants/{}", dir, gid)
 }
 /// The filesystem handler takes paths relative to its root, /.
 fn rel(path: &str) -> String {

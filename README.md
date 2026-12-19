@@ -68,54 +68,86 @@ Root in its runner mode is root and the deployer merged (field-node's docs/NODE.
 host's manifests and autostart, which stay the host's core (the node, its peer and gate), it runs
 the node's **apps** from signed run events in the node's own scope, `node/<name>/run`. The node
 judges them (field-node's `runs.wisp`, with its blessings: a code run takes `run:NAME`, a run that
-gives the app's manifest, its grants, takes `admin`), and root reads the result from the node's
-loopback door. Nothing polls GitHub.
+gives the app's grants takes `admin`), and root reads the result from the node's loopback door.
+Nothing polls GitHub.
 
-Two lines in `initial_state` turn it on, both or neither (root refuses one alone):
+`initial_state` turns it on with `node=` and `runner=`, both or neither (root refuses one alone):
 
 ```
 node=127.0.0.1:7800              the node's door (plain TCP, loopback)
-runner=/var/lib/host/runner      its state: state, packages/, manifests/
+runner=/var/lib/host/runner      its state: state, packages/, grants/, apps/<NAME>/
 settle_s=300                     how long a new build must live to be good (default 300)
 runner_poll_ms=5000              how often it reads runs (default 5000)
+runner_listen=ADDR,...           the bound: the listens an app's grants may name (default none)
+runner_connect=ADDR,...          the connects (default none)
+runner_keys=NAME,...             the keys (default none)
 ```
 
-Each round it asks the door `runs`: one line per app, `app <name> <sha256> <run-id> <manifest-id>
-<parts|->` or `stopped ...`, and `ignored <id> <why>` for steps the node didn't count (logged once).
-On a line it hasn't acted on:
+### What it takes from the node (lux 467020d8)
 
-- **The package** is the blob `<sha256>` from the node, or its `parts` in order (a package over
-  the node's 2 MiB blob cap); each part is checked against its sha256 and the whole against
-  `<sha256>`, at most 16 MiB, before anything stops. It keeps it in `<runner>/packages`. A wrong
-  sha or a missing blob is refused (logged once) and the app runs on.
-- **The grants** are the run's manifest (`run-manifest NAME` on the door, checked to be the one
-  `runs` named), checked by `explicit()` as `start` does. Root spawns its text on the bytes it
-  checked. Theater narrows a child from root's own grants, so a manifest asking more than root
-  holds doesn't start, which counts as a start failure: the runner grants only what it holds.
+The node is internet-facing through its gate, and root holds the union of its children's grants,
+so root doesn't take the node's word for more than it must:
+
+- **It reads the events itself.** For each `runs` line it fetches the run (or stop) event and the
+  grants event by id (`get`), hashes each event's text against its id, and checks its scope
+  (`node/<name>/run`), kind, app, `sha256` and `parts` against the line. So the node can't invent a
+  run or swap an app's grants. It doesn't check signatures or blessings yet: that is the node's
+  judgement, to be pinned in root later.
+- **It never spawns a manifest from the field.** An admin's run carries a **grant list**, and root
+  writes the app's manifest itself from a fixed template, viewer-private's shape: every handler
+  type and policy stated (a type left out would be inherited from root), no runtime, no process,
+  no http-client, no TLS, no messages in, files only in the app's own directory:
+
+  ```
+  init <text>        a line of initial_state (printable ASCII, no " or \, at most 256; up to 64 lines)
+  listen <addr>      only if in runner_listen
+  connect <addr>     only if in runner_connect
+  key <name>         only if in runner_keys
+  files              read-write <runner>/apps/<NAME>, nothing else
+  connections <n>    max_connections, 1 to 256
+  ```
+
+  Anything else, or anything outside the bound, refuses the run (logged once) and the app runs on.
+  So a bad node, or a bug in its judge, can run bad code only inside the box the host reviewed:
+  never with a host child's keys, ports or files. An app that needs TLS, http-client or more is a
+  host child (a manifest in `manifests=`) until the template grows, by a reviewed root PR.
+
+### What it does
+
+On a `runs` line it hasn't acted on (`app <name> <sha256> <run-id> <grants-id> <parts|->`, or
+`stopped ...`; `ignored <id> <why>` lines are logged once):
+
+- **The package** is the blob `<sha256>` from the node, or its `parts` in order (a package over the
+  node's 2 MiB blob cap); each part is checked against its sha256 and the whole against
+  `<sha256>`, at most 16 MiB, before anything stops. It keeps it in `<runner>/packages`. A wrong sha
+  or a missing blob is refused (logged once) and the app runs on. Root spawns the manifest it wrote
+  on exactly the bytes it checked.
 - **Rollback only on death** (colin 113ef86e), as the deployer: a start that fails, or an exit
-  within `settle_s`, puts the last good build back under its manifest, from the state directory,
-  and the failed build (or, when the good build died under a new manifest, that manifest) is off
-  for that app. With no good build yet the app stays stopped. A rollback that fails holds the app
-  until root restarts. A death after `settle_s` is recorded as any child's, and not acted on.
-- **No downgrade:** a build that settled replaces the good one, which goes off with every bad
-  one; a run naming a build that is off is refused, so a run takes an app only to a build it has
-  never run, or keeps the one it runs. Its own rollback is the one way back.
-- **One deploy settles at a time**; a newer run waits for the next round, and only the newest
-  line counts.
-- **Stops:** an `app.stop` stops it. A person's `stop NAME` here stops it until the node's next
-  run for it; stop it in the field to keep it stopped.
-- **The host's names stay the host's:** a run for a name with a manifest in `manifests=` is
-  refused.
+  within `settle_s`, puts the last good build back under its grants, from the state directory, and
+  the failed build (or, when the good build died under new grants, those grants) is off for that
+  app. With no good build yet the app stays stopped. A rollback that fails holds the app until root
+  restarts. A death after `settle_s` is recorded as any child's, and not acted on.
+- **No downgrade:** a build that settled replaces the good one, which goes off with every bad one;
+  a run naming a build that is off is refused, so a run takes an app only to a build it has never
+  run, or keeps the one it runs. Its own rollback is the one way back.
+- **One deploy settles at a time**; a newer run waits for the next round, and only the newest line
+  counts.
+- **Stops:** an `app.stop` stops it. A person's `stop NAME` here holds whatever the node says until
+  that person (or another with the right) runs `start NAME`, which answers `ok runner` and lets the
+  runner run it as the node says on its next round.
+- **The host's names stay the host's:** a run for a name with a manifest in `manifests=` is refused.
 
-`list` shows a runner app as `<id> <name> run:<manifest-id> <state> package=<sha256>`, and the log
-says each step (`root: runner: deploy`, `is good`, `rollback`, `refused, no downgrade`). The state
-(`<runner>/state`, rewritten whole) is `good <name> <sha256> <manifest-id>` and `off <name>
-<sha256|manifest-id>` lines. At root's start every app is gone with it, and the first round starts
-each again: its good build at once from the state directory (nothing fetched), a newer run as a
-new deploy.
+`list` shows a runner app as `<id> <name> run:<grants-id> <state> package=<sha256>`, and the log
+says each step (`root: runner: deploy`, `is good`, `rollback`, `refused`). The state
+(`<runner>/state`, rewritten whole) is `good <name> <sha256> <grants-id>` and `off <name>
+<sha256|grants-id>` lines; the good grants are in `<runner>/grants/<grants-id>`, and their manifest
+is written again from them, within the bound root has then. At root's start every app is gone with
+it, and the first round starts each again: its good build at once from the state directory (no
+blob fetched), a newer run as a new deploy.
 
 Root's own connects are plain (`client_tls.auto_handshake = false`, which applies to root alone):
-the runner's is the only one, to the node on loopback.
+the runner's is the only one, to the node on loopback. A host child that connects with TLS states
+its own `client_tls` (every one on server2 does).
 
 ## The way in (v1, 0298)
 
@@ -348,9 +380,9 @@ Root's own new grant is read on /var/lib/host/deployer/packages, for `deploy`.
 
 Read-write /var/lib/host/runner, its state directory, used only when `runner=` is set; its connect
 to the node's door (127.0.0.1:7800) is already held for 0307. A host turns the runner on with
-`node=` and `runner=` in initial_state; until then root never writes there. When a host's apps all
-come from run events, the grants root holds for them (0348, 0350, 0354 above) stay the bound on
-what an admin's manifest can give, as now.
+`node=` and `runner=` in initial_state; until then root never writes there. What a runner app may
+have is the host's `runner_listen`, `runner_connect` and `runner_keys` (each held by root too, as
+any child's grant), files only under /var/lib/host/runner/apps/NAME, and nothing else.
 
 **What it keeps:** the children, in memory. After a restart the list is
 empty, and children it started earlier are out of its reach (Theater's
@@ -423,12 +455,16 @@ Theater (flake.lock), with a throwaway certificate and allowlist, the client
 - **the log:** each connection's key, each command and its outcome, refusals.
 
 `test-runner.sh` runs root with the runner on against a fake node door (`test-door.py`, files
-the test writes): a run started on the blob's bytes and settled as good; a host's name refused; the
-node's ignored lines logged; a wrong sha refused with the app running on; a package in parts; a
-run naming a replaced build refused (no downgrade); a build whose start fails rolled back and never
-run again; an admin's grants change that dies within settle rolled back to the good build and its
-manifest; a manifest asking more than root holds not started; a grants change that lives made
-good; a stop; and after a restart the good build started from the state directory, nothing fetched.
+the test writes): a run started on the blob's bytes under a manifest written from its grants, and
+settled as good; what it won't take from the node (a run line no event backs, an event whose text
+doesn't hash to its id, a line naming another package than its event, grants naming front-session,
+a listen or a connect outside the bound, an init line with a quote, a grant it doesn't know,
+another app's grants); a host's name refused; the node's ignored lines logged; a wrong sha refused
+with the app running on; a package in parts; a run naming a replaced build refused (no downgrade);
+a build whose start fails rolled back and never run again; an admin's grants change that dies
+within settle rolled back to the good build and its grants; a grants change that lives made good;
+a stop; a person's stop holding until their start; and after a restart the good build started from
+the state directory, no blob fetched.
 Who may run what is the node's to judge, and field-node's tests cover it (tests/test-runs).
 
 Before it, the check asserts root's wasm exports no message-server handler.

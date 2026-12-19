@@ -284,6 +284,11 @@ struct Settings {
     runner_dir: String,
     settle_ms: u64,
     runner_poll_ms: u64,
+    /// The runner's bound (lux 467020d8): the listens, connects and keys an
+    /// app's grants may name. Each empty unless the host lists them.
+    runner_listen: Vec<String>,
+    runner_connect: Vec<String>,
+    runner_keys: Vec<String>,
 }
 
 const MAX_CONNS: usize = 16;
@@ -541,6 +546,9 @@ fn start_up(config: Value) -> Result<(), String> {
         runner_dir: String::new(),
         settle_ms: 300_000,
         runner_poll_ms: 5_000,
+        runner_listen: Vec::new(),
+        runner_connect: Vec::new(),
+        runner_keys: Vec::new(),
     };
     if let Value::String(text) = &config {
         for line in text.lines() {
@@ -557,6 +565,21 @@ fn start_up(config: Value) -> Result<(), String> {
                 "runner" => s.runner_dir = v.trim_end_matches('/').to_string(),
                 "settle_s" => s.settle_ms = v.parse::<u64>().map_err(|_| String::from("settle_s isn't a number"))? * 1000,
                 "runner_poll_ms" => s.runner_poll_ms = v.parse().map_err(|_| String::from("runner_poll_ms isn't a number"))?,
+                "runner_listen" | "runner_connect" | "runner_keys" => {
+                    // They go into a manifest's TOML strings: plain names and addresses only.
+                    let mut items = Vec::new();
+                    for x in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        if x.len() > 128 || !x.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:[]".contains(&b)) {
+                            return Err(format!("{}: {:?} isn't a plain address or key name", k.trim(), x));
+                        }
+                        items.push(x.to_string());
+                    }
+                    match k.trim() {
+                        "runner_listen" => s.runner_listen = items,
+                        "runner_connect" => s.runner_connect = items,
+                        _ => s.runner_keys = items,
+                    }
+                }
                 "autostart" => {
                     for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                         if !valid_name(name) {
@@ -603,6 +626,9 @@ fn start_up(config: Value) -> Result<(), String> {
             dir: r.settings.runner_dir.clone(),
             settle_ms: r.settings.settle_ms,
             poll_ms: r.settings.runner_poll_ms,
+            listen: r.settings.runner_listen.clone(),
+            connect: r.settings.runner_connect.clone(),
+            keys: r.settings.runner_keys.clone(),
         };
         r.runner = Some(runner::start(settings)?);
         // Passive reads are the runner's alone (root's own connections are active).
@@ -1048,6 +1074,9 @@ fn start(name: &str, by: &str) -> String {
     if let Some(c) = root().children.iter().find(|c| c.name == name && c.state == "running") {
         return format!("err {} is already running as {}", name, c.id);
     }
+    if let Some(answer) = runner::person_start(name, by) {
+        return answer;
+    }
     log(format!("root: start {} ({}/{}.toml) asked by {}", name, root().settings.manifests, name, by));
     launch(name, None)
 }
@@ -1278,6 +1307,7 @@ fn stop(name: &str, by: &str) -> String {
             r.children[i].state = "stopped";
             r.children[i].stopped_by_command = true;
             log(format!("root: stopped {} ({})", name, id));
+            runner::person_stopped(name);
             String::from("ok")
         }
         Err(e) => {
