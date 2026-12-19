@@ -139,6 +139,21 @@ keys = ["server2-node", "server2-peer", "server2-gate", "front-session", "front-
 type = "message-server"
 senders = ["children"]
 
+# 0366 (lux): podman, loop and terminal have no policy and nothing to narrow, and root
+# imports none of them. Denied here (theater #294), they are gone from root and so from
+# every child, whatever a child's manifest leaves out
+[[handler]]
+type = "podman"
+deny = true
+
+[[handler]]
+type = "loop"
+deny = true
+
+[[handler]]
+type = "terminal"
+deny = true
+
 # Start children and stop only those (0284's children grant), never another
 # actor and never the runtime.
 [[handler]]

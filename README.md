@@ -321,6 +321,10 @@ type = "disallow"       # or a restrict within root's paths
 type = "disallow"
 ```
 
+Root itself denies podman, loop and terminal (`deny = true`, theater #294;
+they have no policy and nothing to narrow), so no child has them whatever its
+manifest says.
+
 Root refuses to start a manifest without a runtime policy, or without a tcp
 handler that names its `allowed_listen`, as insurance against an omission. It
 checks the text and then spawns that text, not a re-read.

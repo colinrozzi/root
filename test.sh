@@ -73,8 +73,6 @@ child() { # child NAME STATE [SKIP]: a manifest; SKIP leaves out its tcp or runt
   } > "$dir/manifests/$1.toml"
 }
 child auto stay
-# auto denies podman (theater #294): gone from its running set, which `grants` reads back
-printf '\n[[handler]]\ntype = "podman"\ndeny = true\n' >> "$dir/manifests/auto.toml"
 child hello stay
 child early exit
 child late later
@@ -119,7 +117,8 @@ expect_as reader 'start hello' '^err not allowed$'
 # grants (0366): what theater records for a running child, its handlers and its effective policies
 expect_as reader 'grants auto' '^ok \{"handlers":\[[^]]*"tcp"[^]]*\],"permissions":\{.*"file_system":null.*\}\}$'
 got=$(askas reader -- grants auto)
-grep -q '"podman"' <<<"$got" && fail "grants auto lists the denied podman: $got"
+# root's manifest denies podman, loop and terminal, so no child has them, denied by it or not
+grep -qE '"(podman|loop|terminal)"' <<<"$got" && fail "grants auto lists a handler root denies: $got"
 grep -q '"runtime":null' <<<"$got" || fail "grants auto: runtime isn't null: $got"
 grep -q '"timer"' <<<"$got" || fail "grants auto: no timer: $got"
 expect_as reader 'grants hello' '^err no running child named hello$'
