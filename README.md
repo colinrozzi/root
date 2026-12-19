@@ -112,6 +112,19 @@ so root doesn't take the node's word for more than it must:
   never with a host child's keys, ports or files. An app that needs TLS, http-client or more is a
   host child (a manifest in `manifests=`) until the template grows, by a reviewed root PR.
 
+**Before a host turns it on** (lux 30dc16b8): a runner app is any package an admin chooses, so its
+imports aren't ours to limit, and the template can't yet close two gaps in the pinned theater:
+
+1. **podman, loop and terminal** have neither a policy nor a config, so a runner app inherits
+   root's. Once theater #294 is in the pinned theater, the template states `deny = true` for all
+   three.
+2. **store, random and message_server:** their `disallow` policies are inert until experiment 0353,
+   so an app importing store gets root's store handler. Wait for 0353, or deny the three with deny
+   blocks once #294 is in.
+
+The host PR that turns the runner on pins a theater with #294 (and 0353, or the deny blocks), and
+the template here moves with it.
+
 ### What it does
 
 On a `runs` line it hasn't acted on (`app <name> <sha256> <run-id> <grants-id> <parts|->`, or
