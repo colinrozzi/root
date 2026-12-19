@@ -7,7 +7,8 @@
     rust-overlay = { url = "github:oxalica/rust-overlay"; inputs.nixpkgs.follows = "nixpkgs"; };
     # the theater the tests run against: a main rev, pinned (with its narHash) in flake.lock. It
     # keeps its own nixpkgs, as its CI builds it.
-    theater.url = "github:colinrozzi/theater/8ec7f5365f3f7de2f4d2a4f25a3ce8cb16de8d28";
+    # 275b84f (0366): get-actor-grants, which `grants` calls (#295), and deny blocks (#294)
+    theater.url = "github:colinrozzi/theater/275b84fa451892b0d07fd9e5bc3acf65befd0fdb";
   };
 
   outputs = { self, nixpkgs, crane, rust-overlay, theater, ... }:
